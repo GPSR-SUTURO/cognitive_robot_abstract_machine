@@ -1,11 +1,23 @@
 """
-The world graph the tests of the plan dataset share.
+The world, the states and the identifiers the tests of the plan dataset share.
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
+from cramspeech.plan_dataset.domain import (
+    ClothingColor,
+    ClothingItem,
+    GuestName,
+    PersonGesture,
+    PersonPosture,
+    PersonState,
+    SymbolicState,
+)
+from cramspeech.plan_dataset.plan_language import PersonName
 from cramspeech.plan_dataset.world import (
     ObjectNode,
     PlaceCapability,
@@ -79,4 +91,72 @@ def world_graph() -> WorldGraph:
                 is_enclosed=True,
             ),
         ),
+    )
+
+
+# %% states
+@pytest.fixture
+def start_state(world_graph: WorldGraph) -> SymbolicState:
+    """
+    :return: The robot in the kitchen and the operator in the bedroom.
+    """
+    return SymbolicState.from_world_graph(
+        world_graph=world_graph,
+        robot_location="kitchen_1",
+        operator_location="bedroom_1",
+    )
+
+
+@pytest.fixture
+def guest_state(start_state: SymbolicState) -> SymbolicState:
+    """
+    :return: The start with three guests the map does not show: Angel waving at the
+        desk in the bedroom, Jane in the open kitchen, and Axel at the kitchen table,
+        who walks to the bedroom once met.
+    """
+    return replace(
+        start_state,
+        people=(
+            *start_state.people,
+            PersonState(
+                name=GuestName.ANGEL,
+                location_identifier="desk_1",
+                posture=PersonPosture.STANDING,
+                gesture=PersonGesture.WAVING,
+                clothing_color=ClothingColor.RED,
+                clothing_item=ClothingItem.JACKET,
+            ),
+            PersonState(
+                name=GuestName.JANE,
+                location_identifier="kitchen_1",
+                posture=PersonPosture.STANDING,
+                clothing_color=ClothingColor.ORANGE,
+                clothing_item=ClothingItem.COAT,
+            ),
+            PersonState(
+                name=GuestName.AXEL,
+                location_identifier="side_table_1",
+                posture=PersonPosture.STANDING,
+                gesture=PersonGesture.POINTING_LEFT,
+                clothing_color=ClothingColor.BLUE,
+                clothing_item=ClothingItem.SHIRT,
+                location_after_meeting="bedroom_1",
+            ),
+        ),
+    )
+
+
+# %% identifiers
+def reveal_everything(*, world_graph: WorldGraph) -> frozenset[str]:
+    """
+    :param world_graph: A world.
+    :return: Every identifier of the world and the operator.
+    """
+    return frozenset(
+        (
+            PersonName.OPERATOR,
+            *(room.identifier for room in world_graph.rooms),
+            *(place.identifier for place in world_graph.places),
+            *(item.identifier for item in world_graph.objects),
+        )
     )

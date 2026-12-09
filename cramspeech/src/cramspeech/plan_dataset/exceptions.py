@@ -97,3 +97,34 @@ class SeveralObjectsHeld(DataclassException):
 
     def suggest_correction(self) -> str:
         return "Put all but one of the held objects down before the episode starts."
+
+
+# %% goals
+@dataclass(kw_only=True)
+class GoalSizeOutOfRange(DataclassException):
+    """
+    Raised when a goal holds no parts or more parts than its kind allows.
+    """
+
+    goal_name: str
+    """
+    The kind of goal that has the wrong number of parts.
+    """
+
+    size: int
+    """
+    The number of parts the goal was given.
+    """
+
+    maximum_size: int
+    """
+    The most parts a goal of this kind holds.
+    """
+
+    def error_message(self) -> str:
+        return (
+            f"A {self.goal_name} holds 1 to {self.maximum_size} parts, not {self.size}."
+        )
+
+    def suggest_correction(self) -> str:
+        return "Split the goal or drop parts until it fits."
