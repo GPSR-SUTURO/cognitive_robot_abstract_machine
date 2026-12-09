@@ -39,6 +39,11 @@ class RoomKind(StrEnum):
     A room to wash in.
     """
 
+    APARTMENT = "apartment"
+    """
+    All of a world that is not divided into rooms.
+    """
+
 
 class PlaceCapability(StrEnum):
     """
@@ -169,7 +174,8 @@ class ObjectNode(HouseholdItemNode):
 @dataclass(frozen=True, kw_only=True)
 class WorldGraph:
     """
-    All rooms, places and objects of one world. No two of them share an identifier.
+    All rooms, places and objects of one world, and the objects the robot holds. No two
+    of them share an identifier.
     """
 
     world_identifier: str
@@ -196,6 +202,11 @@ class WorldGraph:
     objects: tuple[ObjectNode, ...]
     """
     The objects at all places.
+    """
+
+    held_objects: tuple[HouseholdItemNode, ...] = ()
+    """
+    The objects in the hands of the robot, which are at no place.
     """
 
 
