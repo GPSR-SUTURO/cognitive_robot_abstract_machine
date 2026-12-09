@@ -834,6 +834,14 @@ class PerceptionOracle(ABC):
         :return: The people the robot can find, by their names.
         """
 
+    @abstractmethod
+    def read_result(self, *, value: str | None) -> str | None:
+        """
+        :param value: What the robot would see if it counts, compares or finds out in
+            the world as it is, or none if the person does not show the feature.
+        :return: The result the robot gets when it counts, compares or finds out.
+        """
+
 
 @dataclass(kw_only=True)
 class BeliefOracle(PerceptionOracle):
@@ -848,6 +856,9 @@ class BeliefOracle(PerceptionOracle):
     def read_people(self, *, state: SymbolicState) -> dict[str, PersonState]:
         return state.believed_people_by_name
 
+    def read_result(self, *, value: str | None) -> str | None:
+        return SayToken.RESULT
+
 
 @dataclass(kw_only=True)
 class TruthOracle(PerceptionOracle):
@@ -860,6 +871,9 @@ class TruthOracle(PerceptionOracle):
 
     def read_people(self, *, state: SymbolicState) -> dict[str, PersonState]:
         return state.people_by_name
+
+    def read_result(self, *, value: str | None) -> str | None:
+        return value
 
 
 # %% transitions
@@ -1133,7 +1147,9 @@ class ActionTransitionEngine:
                 found_identifiers=tuple(match.identifier for match in matches),
             ).replace_in(discoveries=state.discovered_objects),
             last_result=(
-                state.last_result if step.superlative is None else matches[0].label
+                state.last_result
+                if step.superlative is None
+                else self.oracle.read_result(value=matches[0].label)
             ),
         )
 
@@ -1144,7 +1160,9 @@ class ActionTransitionEngine:
         Leaves the number of objects the robot sees for the words as the result.
         """
         matches = self.perceive_objects(state=state, words=step.object_name)
-        return replace(state, last_result=str(len(matches)))
+        return replace(
+            state, last_result=self.oracle.read_result(value=str(len(matches)))
+        )
 
     def pick_up(
         self, *, state: SymbolicState, step: PickUpStep
@@ -1317,7 +1335,9 @@ class ActionTransitionEngine:
         Leaves the number of people the robot sees for the words as the result.
         """
         matches = self.perceive_people(state=state, words=step.person_descriptor)
-        return replace(state, last_result=str(len(matches)))
+        return replace(
+            state, last_result=self.oracle.read_result(value=str(len(matches)))
+        )
 
     def find_out(
         self, *, state: SymbolicState, step: FindOutStep
@@ -1329,7 +1349,9 @@ class ActionTransitionEngine:
         person = self.reach_person(state=state, words=step.person_name)
         if isinstance(person, FailureKind):
             return person
-        feature = person.describe_feature(feature=step.feature)
+        feature = self.oracle.read_result(
+            value=person.describe_feature(feature=step.feature)
+        )
         if feature is None:
             return FailureKind.FEATURE_UNKNOWN
         return replace(state, last_result=feature, person_beside_robot=person.name)

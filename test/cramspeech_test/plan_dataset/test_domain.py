@@ -324,6 +324,78 @@ def test_object_held_at_the_start_can_be_found_once_put_down(
     assert state.last_result == "1"
 
 
+# %% results under belief
+@pytest.mark.parametrize(
+    ("steps", "truth_result"),
+    [
+        pytest.param(
+            [
+                NavigateToLocationStep(location_name="desk_1"),
+                CountObjectsStep(object_name="fruit"),
+            ],
+            "1",
+            id="count objects",
+        ),
+        pytest.param(
+            [
+                NavigateToLocationStep(location_name="desk_1"),
+                CountPeopleStep(person_descriptor="person"),
+            ],
+            "1",
+            id="count people",
+        ),
+        pytest.param(
+            [
+                NavigateToPersonStep(person_name=PersonName.OPERATOR),
+                FindOutStep(
+                    person_name=PersonName.OPERATOR, feature=PersonFeature.NAME
+                ),
+            ],
+            PersonName.OPERATOR,
+            id="find out",
+        ),
+        pytest.param(
+            [
+                FindObjectStep(
+                    object_name="knife", superlative=ObjectSuperlative.BIGGEST
+                )
+            ],
+            "knife",
+            id="comparing search",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("oracle", "is_truth"),
+    [
+        pytest.param(TruthOracle(), True, id="truth"),
+        pytest.param(BeliefOracle(), False, id="belief"),
+    ],
+)
+def test_result_is_the_real_value_only_under_the_truth(
+    world_graph: WorldGraph,
+    guest_state: SymbolicState,
+    oracle: PerceptionOracle,
+    is_truth: bool,
+    steps: list[PlanStep],
+    truth_result: str,
+) -> None:
+    """
+    Where the robot counts, compares or finds out, the truth leaves what is there and
+    the belief leaves the token for a result it cannot know.
+    """
+    engine = ActionTransitionEngine(world_graph=world_graph, oracle=oracle)
+
+    state = run_steps(
+        engine=engine,
+        state=guest_state,
+        steps=steps,
+        allowed_identifiers=reveal_everything(world_graph=world_graph),
+    )
+
+    assert state.last_result == (truth_result if is_truth else SayToken.RESULT)
+
+
 # %% steps that cannot run
 @pytest.mark.parametrize(
     ("oracle", "steps", "unrevealed", "expected_failure"),

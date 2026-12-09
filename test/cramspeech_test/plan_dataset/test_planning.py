@@ -9,15 +9,32 @@ from dataclasses import replace
 
 import pytest
 
-from cramspeech.plan_dataset.domain import FailureKind, GuestName, SymbolicState
+from cramspeech.plan_dataset.domain import (
+    ActionTransitionEngine,
+    BeliefOracle,
+    FailureKind,
+    GuestName,
+    PersonGesture,
+    PersonState,
+    SymbolicState,
+)
 from cramspeech.plan_dataset.exceptions import (
     GoalSizeOutOfRange,
     MalformedPlanStatement,
 )
-from cramspeech.plan_dataset.plan_language import PersonName, PlanAction
+from cramspeech.plan_dataset.plan_language import (
+    PersonFeature,
+    PersonName,
+    PlanAction,
+    SayToken,
+)
 from cramspeech.plan_dataset.planning import (
+    AStarPlanner,
     CommandGoal,
+    CommandSearch,
+    CommandVocabulary,
     CompletedPlan,
+    CountRequest,
     ContainersLeftOpen,
     ContainerStateGoal,
     EntityFoundGoal,
@@ -32,11 +49,12 @@ from cramspeech.plan_dataset.planning import (
     PlanVerifier,
     QuestionAnsweredGoal,
     RobotAtGoal,
+    SearchNode,
     SpeechDeliveredGoal,
     UnreadablePlan,
     VerificationReport,
 )
-from cramspeech.plan_dataset.world import WorldGraph
+from cramspeech.plan_dataset.world import ObjectNode, WorldGraph
 
 from .conftest import reveal_everything
 
@@ -1045,3 +1063,820 @@ def test_the_intervals_of_the_reports_never_overlap(scorer: PlanRewardScorer) ->
     assert success[1] <= 1.0
     assert scorer.unrevealed_reward <= scorer.failed_step_reward
     assert scorer.failed_step_reward <= scorer.containers_left_open_reward
+
+
+# %% remaining steps
+@pytest.mark.parametrize(
+    ("atom", "held_object_identifier", "expected_steps"),
+    [
+        pytest.param(
+            RobotAtGoal(target_identifiers=names("kitchen_1")),
+            None,
+            0,
+            id="fact that holds",
+        ),
+        pytest.param(
+            RobotAtGoal(target_identifiers=names("desk_1")),
+            None,
+            1,
+            id="fact that does not hold",
+        ),
+        pytest.param(
+            ObjectPlacedGoal(
+                object_identifiers=names("orange_1"), place_identifiers=names("desk_1")
+            ),
+            None,
+            0,
+            id="object already placed",
+        ),
+        pytest.param(
+            ObjectPlacedGoal(
+                object_identifiers=names("apple_1"), place_identifiers=names("desk_1")
+            ),
+            None,
+            2,
+            id="object to pick up and place",
+        ),
+        pytest.param(
+            ObjectPlacedGoal(
+                object_identifiers=names("apple_1"), place_identifiers=names("desk_1")
+            ),
+            "apple_1",
+            1,
+            id="object held and to place",
+        ),
+        pytest.param(
+            ObjectDeliveredGoal(
+                object_identifiers=names("apple_1"),
+                person_names=names(PersonName.OPERATOR),
+            ),
+            None,
+            2,
+            id="object to pick up and give",
+        ),
+        pytest.param(
+            ObjectDeliveredGoal(
+                object_identifiers=names("apple_1"),
+                person_names=names(PersonName.OPERATOR),
+            ),
+            "apple_1",
+            1,
+            id="object held and to give",
+        ),
+    ],
+)
+def test_atom_bounds_the_steps_that_remain(
+    start_state: SymbolicState,
+    atom: GoalAtom,
+    held_object_identifier: str | None,
+    expected_steps: int,
+) -> None:
+    """
+    An object to move takes a pick up and a release unless the robot holds it, and any
+    other fact takes one step.
+    """
+    state = replace(start_state, held_object_identifier=held_object_identifier)
+
+    assert atom.minimum_remaining_steps(state=state) == expected_steps
+
+
+# %% planner
+@pytest.fixture
+def planner(world_graph: WorldGraph) -> AStarPlanner:
+    """
+    :return: Plans in the shared world.
+    """
+    return AStarPlanner(world_graph=world_graph)
+
+
+@pytest.fixture
+def tomato_goal() -> InstructionGoal:
+    """
+    :return: The goal to bring a tomato to the operator, of which the map shows nothing
+        and the instruction assumes one in the fridge.
+    """
+    return InstructionGoal(
+        commands=(
+            CommandGoal(
+                stages=(
+                    (
+                        ObjectDeliveredGoal(
+                            object_identifiers=names("tomato_1", "assumed_tomato_1"),
+                            person_names=names(PersonName.OPERATOR),
+                        ),
+                    ),
+                ),
+                assumed_objects=(
+                    ObjectNode(
+                        identifier="assumed_tomato_1",
+                        label="tomato",
+                        place_identifier="fridge_1",
+                        is_enclosed=True,
+                    ),
+                ),
+                vocabulary=CommandVocabulary(
+                    location_identifiers=names("fridge_1"), object_names=names("tomato")
+                ),
+            ),
+        )
+    )
+
+
+@pytest.fixture
+def waving_person_goal() -> InstructionGoal:
+    """
+    :return: The goal to tell the operator the name of the waving person in the
+        bedroom, of whom the instruction assumes one and the map shows nobody.
+    """
+    return InstructionGoal(
+        commands=(
+            CommandGoal(
+                stages=(
+                    (
+                        SpeechDeliveredGoal(
+                            texts=names("Angel", SayToken.RESULT),
+                            listener_names=names(PersonName.OPERATOR),
+                        ),
+                    ),
+                ),
+                assumed_people=(
+                    PersonState(
+                        name="assumed_person_1",
+                        location_identifier="bedroom_1",
+                        gesture=PersonGesture.WAVING,
+                    ),
+                ),
+                vocabulary=CommandVocabulary(
+                    location_identifiers=names("bedroom_1"),
+                    person_names=names("waving person"),
+                    features=frozenset({PersonFeature.NAME}),
+                ),
+            ),
+        )
+    )
+
+
+def test_planner_finds_the_shortest_plan_for_a_visible_object(
+    planner: AStarPlanner,
+    plan_verifier: PlanVerifier,
+    allowed_identifiers: frozenset[str],
+    start_state: SymbolicState,
+) -> None:
+    """
+    The map shows the apple on the side table, so the plan names it by identifier.
+    """
+    goal = InstructionGoal(
+        commands=(
+            CommandGoal(
+                stages=(
+                    (
+                        ObjectPlacedGoal(
+                            object_identifiers=names("apple_1"),
+                            place_identifiers=names("desk_1"),
+                        ),
+                    ),
+                ),
+                vocabulary=CommandVocabulary(
+                    location_identifiers=names("side_table_1", "desk_1"),
+                    object_names=names("apple_1"),
+                ),
+            ),
+        )
+    )
+
+    plan = planner.plan_instruction(
+        goal=goal, state=start_state, allowed_identifiers=allowed_identifiers
+    )
+
+    assert plan.to_python_text() == write_plan(
+        'navigate(location="side_table_1")',
+        'pick_up(object="apple_1")',
+        'navigate(location="desk_1")',
+        'place(object="apple_1", location="desk_1")',
+    )
+    assert plan_verifier.verify_plan(
+        plan_text=plan.to_python_text(),
+        goal=goal,
+        state=start_state,
+        allowed_identifiers=allowed_identifiers,
+    ) == CompletedPlan(step_count=4, reached_command_count=1, command_count=1)
+
+
+def test_planner_never_moves_a_person_the_command_does_not_ask_to_escort(
+    planner: AStarPlanner, allowed_identifiers: frozenset[str]
+) -> None:
+    """
+    The operator waits in the kitchen with the robot.
+
+    Making the operator follow the robot to the table would save a step, but the command
+    only asks for the apple.
+    """
+    goal = InstructionGoal(
+        commands=(
+            CommandGoal(
+                stages=(
+                    (
+                        ObjectDeliveredGoal(
+                            object_identifiers=names("apple_1"),
+                            person_names=names(PersonName.OPERATOR),
+                        ),
+                    ),
+                ),
+                vocabulary=CommandVocabulary(
+                    location_identifiers=names("side_table_1"),
+                    object_names=names("apple_1"),
+                ),
+            ),
+        )
+    )
+
+    plan = planner.plan_instruction(
+        goal=goal,
+        state=SymbolicState.from_world_graph(
+            world_graph=planner.world_graph,
+            robot_location="kitchen_1",
+            operator_location="kitchen_1",
+        ),
+        allowed_identifiers=allowed_identifiers,
+    )
+
+    assert plan.to_python_text() == write_plan(
+        'navigate(location="side_table_1")',
+        'pick_up(object="apple_1")',
+        'navigate(person="operator")',
+        'give(object="apple_1", person="operator")',
+    )
+
+
+def test_planner_fetches_a_hidden_object_by_words_and_closes_the_container(
+    planner: AStarPlanner,
+    plan_verifier: PlanVerifier,
+    allowed_identifiers: frozenset[str],
+    start_state: SymbolicState,
+    tomato_goal: InstructionGoal,
+) -> None:
+    """
+    The map hides the tomato in the closed fridge, so the plan opens the fridge, finds
+    the tomato by its words and closes the fridge again before it leaves.
+    """
+    revealed = allowed_identifiers - {"tomato_1"}
+
+    plan = planner.plan_instruction(
+        goal=tomato_goal, state=start_state, allowed_identifiers=revealed
+    )
+
+    assert plan.to_python_text() == write_plan(
+        'navigate(location="fridge_1")',
+        'open(location="fridge_1")',
+        'find(object="tomato")',
+        'pick_up(object="tomato")',
+        'close(location="fridge_1")',
+        'navigate(person="operator")',
+        'give(object="tomato", person="operator")',
+    )
+    assert plan_verifier.verify_plan(
+        plan_text=plan.to_python_text(),
+        goal=tomato_goal,
+        state=start_state,
+        allowed_identifiers=revealed,
+    ) == CompletedPlan(step_count=7, reached_command_count=1, command_count=1)
+
+
+def test_planner_reads_a_result_about_a_person_it_never_saw(
+    planner: AStarPlanner,
+    plan_verifier: PlanVerifier,
+    allowed_identifiers: frozenset[str],
+    guest_state: SymbolicState,
+    waving_person_goal: InstructionGoal,
+) -> None:
+    """
+    The planner only believes in a waving person in the bedroom, and the plan says the
+    result to the operator, which Angel turns into a name when it runs.
+    """
+    plan = planner.plan_instruction(
+        goal=waving_person_goal,
+        state=guest_state,
+        allowed_identifiers=allowed_identifiers,
+    )
+
+    assert plan.to_python_text() == write_plan(
+        'navigate(location="bedroom_1")',
+        'find(person="waving person")',
+        'find_out(person="waving person", feature="name")',
+        'navigate(person="operator")',
+        'say(text="<result>")',
+    )
+    assert plan_verifier.verify_plan(
+        plan_text=plan.to_python_text(),
+        goal=waving_person_goal,
+        state=guest_state,
+        allowed_identifiers=allowed_identifiers,
+    ) == CompletedPlan(step_count=5, reached_command_count=1, command_count=1)
+
+
+def test_planner_counts_with_a_result_the_truth_fills_in(
+    planner: AStarPlanner,
+    plan_verifier: PlanVerifier,
+    allowed_identifiers: frozenset[str],
+    start_state: SymbolicState,
+) -> None:
+    """
+    The plan counts the fruit of the bedroom where the operator waits and says the
+    result, which the orange on the desk turns into one.
+    """
+    goal = InstructionGoal(
+        commands=(
+            CommandGoal(
+                stages=(
+                    (
+                        SpeechDeliveredGoal(
+                            texts=names("1", SayToken.RESULT),
+                            listener_names=names(PersonName.OPERATOR),
+                        ),
+                    ),
+                ),
+                vocabulary=CommandVocabulary(
+                    object_counts=frozenset(
+                        {CountRequest(words="fruit", location_identifier="bedroom_1")}
+                    )
+                ),
+            ),
+        )
+    )
+
+    plan = planner.plan_instruction(
+        goal=goal, state=start_state, allowed_identifiers=allowed_identifiers
+    )
+
+    assert plan.to_python_text() == write_plan(
+        'navigate(person="operator")', 'count(object="fruit")', 'say(text="<result>")'
+    )
+    assert plan_verifier.verify_plan(
+        plan_text=plan.to_python_text(),
+        goal=goal,
+        state=start_state,
+        allowed_identifiers=allowed_identifiers,
+    ) == CompletedPlan(step_count=3, reached_command_count=1, command_count=1)
+
+
+def test_planner_counts_where_the_command_asks(
+    planner: AStarPlanner,
+    plan_verifier: PlanVerifier,
+    allowed_identifiers: frozenset[str],
+) -> None:
+    """
+    The robot and the operator are in the bedroom, and the command asks for the knives
+    of the kitchen.
+
+    Counting in the bedroom would be shorter and say zero.
+    """
+    state = SymbolicState.from_world_graph(
+        world_graph=planner.world_graph,
+        robot_location="bedroom_1",
+        operator_location="bedroom_1",
+    )
+    goal = InstructionGoal(
+        commands=(
+            CommandGoal(
+                stages=(
+                    (
+                        SpeechDeliveredGoal(
+                            texts=names("1", SayToken.RESULT),
+                            listener_names=names(PersonName.OPERATOR),
+                        ),
+                    ),
+                ),
+                vocabulary=CommandVocabulary(
+                    location_identifiers=names("kitchen_1"),
+                    object_counts=frozenset(
+                        {CountRequest(words="knife", location_identifier="kitchen_1")}
+                    ),
+                ),
+            ),
+        )
+    )
+
+    plan = planner.plan_instruction(
+        goal=goal, state=state, allowed_identifiers=allowed_identifiers
+    )
+
+    assert plan.to_python_text() == write_plan(
+        'navigate(location="kitchen_1")',
+        'count(object="knife")',
+        'navigate(person="operator")',
+        'say(text="<result>")',
+    )
+    assert plan_verifier.verify_plan(
+        plan_text=plan.to_python_text(),
+        goal=goal,
+        state=state,
+        allowed_identifiers=allowed_identifiers,
+    ) == CompletedPlan(step_count=4, reached_command_count=1, command_count=1)
+
+
+def test_plan_does_not_depend_on_where_the_hidden_tomato_really_is(
+    planner: AStarPlanner,
+    allowed_identifiers: frozenset[str],
+    start_state: SymbolicState,
+    tomato_goal: InstructionGoal,
+) -> None:
+    """
+    Moving the tomato in the truth to the desk leaves the plan as it was.
+    """
+    moved = replace(
+        start_state,
+        object_locations=frozenset(
+            replace(location, location_identifier="desk_1", is_enclosed=False)
+            if location.object_identifier == "tomato_1"
+            else location
+            for location in start_state.object_locations
+        ),
+    )
+
+    plan = planner.plan_instruction(
+        goal=tomato_goal, state=start_state, allowed_identifiers=allowed_identifiers
+    )
+    plan_with_moved_tomato = planner.plan_instruction(
+        goal=tomato_goal, state=moved, allowed_identifiers=allowed_identifiers
+    )
+
+    assert plan_with_moved_tomato == plan
+
+
+def test_plan_does_not_depend_on_where_the_guests_really_are(
+    planner: AStarPlanner,
+    allowed_identifiers: frozenset[str],
+    start_state: SymbolicState,
+    guest_state: SymbolicState,
+    waving_person_goal: InstructionGoal,
+) -> None:
+    """
+    A world with three guests and a world with none give the same plan.
+    """
+    plan = planner.plan_instruction(
+        goal=waving_person_goal,
+        state=start_state,
+        allowed_identifiers=allowed_identifiers,
+    )
+    plan_with_guests = planner.plan_instruction(
+        goal=waving_person_goal,
+        state=guest_state,
+        allowed_identifiers=allowed_identifiers,
+    )
+
+    assert plan_with_guests == plan
+
+
+@pytest.mark.parametrize(
+    ("first_target", "expected_lines"),
+    [
+        pytest.param(
+            "side_table_1",
+            ['navigate(location="side_table_1")', 'navigate(location="desk_1")'],
+            id="first stage on the way",
+        ),
+        pytest.param(
+            "kitchen_1",
+            ['navigate(location="desk_1")'],
+            id="first stage reached by the start",
+        ),
+    ],
+)
+def test_planner_reaches_the_stages_of_a_command_in_order(
+    planner: AStarPlanner,
+    allowed_identifiers: frozenset[str],
+    start_state: SymbolicState,
+    first_target: str,
+    expected_lines: list[str],
+) -> None:
+    """
+    The plan visits the first target unless the robot already stands there at the start.
+    """
+    goal = InstructionGoal(
+        commands=(
+            CommandGoal(
+                stages=(
+                    (RobotAtGoal(target_identifiers=names(first_target)),),
+                    (RobotAtGoal(target_identifiers=names("desk_1")),),
+                ),
+                vocabulary=CommandVocabulary(
+                    location_identifiers=names("side_table_1", "desk_1")
+                ),
+            ),
+        )
+    )
+
+    plan = planner.plan_instruction(
+        goal=goal, state=start_state, allowed_identifiers=allowed_identifiers
+    )
+
+    assert plan.to_python_text() == write_plan(*expected_lines)
+
+
+def test_second_command_is_planned_from_where_the_first_ended(
+    planner: AStarPlanner,
+    allowed_identifiers: frozenset[str],
+    start_state: SymbolicState,
+) -> None:
+    """
+    The first command takes the apple and the second places it, so the second plan
+    starts with the apple in the hand.
+    """
+    vocabulary = CommandVocabulary(
+        location_identifiers=names("side_table_1", "desk_1"),
+        object_names=names("apple_1"),
+    )
+    goal = InstructionGoal(
+        commands=(
+            CommandGoal(
+                stages=(
+                    (
+                        ObjectCarriedGoal(
+                            object_identifiers=names("apple_1"),
+                            location_identifiers=names("side_table_1"),
+                        ),
+                    ),
+                ),
+                vocabulary=vocabulary,
+            ),
+            CommandGoal(
+                stages=(
+                    (
+                        ObjectPlacedGoal(
+                            object_identifiers=names("apple_1"),
+                            place_identifiers=names("desk_1"),
+                        ),
+                    ),
+                ),
+                vocabulary=vocabulary,
+            ),
+        )
+    )
+
+    plan = planner.plan_instruction(
+        goal=goal, state=start_state, allowed_identifiers=allowed_identifiers
+    )
+
+    assert plan.to_python_text() == write_plan(
+        'navigate(location="side_table_1")',
+        'pick_up(object="apple_1")',
+        "",
+        'navigate(location="desk_1")',
+        'place(object="apple_1", location="desk_1")',
+    )
+
+
+def test_planner_leaves_a_container_open_that_the_goal_keeps_open(
+    planner: AStarPlanner,
+    allowed_identifiers: frozenset[str],
+    start_state: SymbolicState,
+) -> None:
+    """
+    No closing step follows the opening of a container that has to stand open.
+    """
+    goal = InstructionGoal(
+        commands=(
+            CommandGoal(
+                stages=(
+                    (
+                        ContainerStateGoal(
+                            container_identifier="fridge_1", is_open=True
+                        ),
+                    ),
+                ),
+                vocabulary=CommandVocabulary(location_identifiers=names("fridge_1")),
+            ),
+        )
+    )
+
+    plan = planner.plan_instruction(
+        goal=goal, state=start_state, allowed_identifiers=allowed_identifiers
+    )
+
+    assert plan.to_python_text() == write_plan(
+        'navigate(location="fridge_1")', 'open(location="fridge_1")'
+    )
+
+
+def test_planner_answers_a_question_only_where_the_person_waits(
+    planner: AStarPlanner,
+    allowed_identifiers: frozenset[str],
+    start_state: SymbolicState,
+) -> None:
+    """
+    The operator waits in the bedroom, so the robot goes there first.
+    """
+    goal = InstructionGoal(
+        commands=(
+            CommandGoal(
+                stages=(
+                    (QuestionAnsweredGoal(person_names=names(PersonName.OPERATOR)),),
+                )
+            ),
+        )
+    )
+
+    plan = planner.plan_instruction(
+        goal=goal, state=start_state, allowed_identifiers=allowed_identifiers
+    )
+
+    assert plan.to_python_text() == write_plan(
+        'navigate(person="operator")', 'answer_question(person="operator")'
+    )
+
+
+def test_planner_guides_a_person_it_first_has_to_find(
+    planner: AStarPlanner,
+    plan_verifier: PlanVerifier,
+    allowed_identifiers: frozenset[str],
+    guest_state: SymbolicState,
+) -> None:
+    """
+    The instruction assumes a waving person in the bedroom, whom the robot finds and
+    guides to the kitchen.
+
+    In the truth that person is Angel at the desk.
+    """
+    goal = InstructionGoal(
+        commands=(
+            CommandGoal(
+                stages=(
+                    (
+                        PersonEscortedGoal(
+                            person_names=names(GuestName.ANGEL, "assumed_person_1"),
+                            action=PlanAction.GUIDE,
+                            destination_identifiers=names("kitchen_1"),
+                        ),
+                    ),
+                ),
+                assumed_people=(
+                    PersonState(
+                        name="assumed_person_1",
+                        location_identifier="bedroom_1",
+                        gesture=PersonGesture.WAVING,
+                    ),
+                ),
+                vocabulary=CommandVocabulary(
+                    location_identifiers=names("bedroom_1", "kitchen_1"),
+                    person_names=names("waving person"),
+                ),
+            ),
+        )
+    )
+
+    plan = planner.plan_instruction(
+        goal=goal, state=guest_state, allowed_identifiers=allowed_identifiers
+    )
+
+    assert plan.to_python_text() == write_plan(
+        'navigate(location="bedroom_1")',
+        'find(person="waving person")',
+        'guide(person="waving person", destination="kitchen_1")',
+    )
+    assert plan_verifier.verify_plan(
+        plan_text=plan.to_python_text(),
+        goal=goal,
+        state=guest_state,
+        allowed_identifiers=allowed_identifiers,
+    ) == CompletedPlan(step_count=3, reached_command_count=1, command_count=1)
+
+
+def test_planner_leaves_a_container_open_that_was_open_at_the_start(
+    planner: AStarPlanner,
+    allowed_identifiers: frozenset[str],
+    start_state: SymbolicState,
+) -> None:
+    """
+    The fridge stood open before the instruction, so going to the desk is all it takes.
+    """
+    goal = InstructionGoal(
+        commands=(
+            CommandGoal(
+                stages=((RobotAtGoal(target_identifiers=names("desk_1")),),),
+                vocabulary=CommandVocabulary(location_identifiers=names("desk_1")),
+            ),
+        )
+    )
+
+    plan = planner.plan_instruction(
+        goal=goal,
+        state=replace(start_state, open_containers=frozenset({"fridge_1"})),
+        allowed_identifiers=allowed_identifiers,
+    )
+
+    assert plan.to_python_text() == write_plan('navigate(location="desk_1")')
+
+
+def test_later_command_finds_what_an_earlier_command_assumed(
+    planner: AStarPlanner,
+    plan_verifier: PlanVerifier,
+    allowed_identifiers: frozenset[str],
+    start_state: SymbolicState,
+    tomato_goal: InstructionGoal,
+) -> None:
+    """
+    The first command opens the fridge, in which the instruction assumes a tomato, and
+    the second brings that tomato to the operator.
+    """
+    tomato = tomato_goal.commands[0]
+    goal = InstructionGoal(
+        commands=(
+            CommandGoal(
+                stages=(
+                    (
+                        ContainerStateGoal(
+                            container_identifier="fridge_1", is_open=True
+                        ),
+                    ),
+                ),
+                assumed_objects=tomato.assumed_objects,
+                vocabulary=CommandVocabulary(location_identifiers=names("fridge_1")),
+            ),
+            replace(tomato, assumed_objects=()),
+        )
+    )
+    revealed = allowed_identifiers - {"tomato_1"}
+
+    plan = planner.plan_instruction(
+        goal=goal, state=start_state, allowed_identifiers=revealed
+    )
+
+    assert plan.to_python_text() == write_plan(
+        'navigate(location="fridge_1")',
+        'open(location="fridge_1")',
+        "",
+        'find(object="tomato")',
+        'pick_up(object="tomato")',
+        'navigate(person="operator")',
+        'give(object="tomato", person="operator")',
+    )
+    assert plan_verifier.verify_plan(
+        plan_text=plan.to_python_text(),
+        goal=goal,
+        state=start_state,
+        allowed_identifiers=revealed,
+    ) == CompletedPlan(step_count=6, reached_command_count=2, command_count=2)
+
+
+def test_no_step_is_estimated_to_remain_once_both_stages_were_reached(
+    world_graph: WorldGraph,
+    allowed_identifiers: frozenset[str],
+    start_state: SymbolicState,
+) -> None:
+    """
+    The robot was in the kitchen and now stands at the desk, so the command is done
+    although the earlier stage no longer holds.
+    """
+    search = CommandSearch(
+        goal=CommandGoal(
+            stages=(
+                (RobotAtGoal(target_identifiers=names("kitchen_1")),),
+                (RobotAtGoal(target_identifiers=names("desk_1")),),
+            ),
+            vocabulary=CommandVocabulary(
+                location_identifiers=names("kitchen_1", "desk_1")
+            ),
+        ),
+        engine=ActionTransitionEngine(world_graph=world_graph, oracle=BeliefOracle()),
+        start_state=start_state,
+        allowed_identifiers=allowed_identifiers,
+        kept_open_identifiers=frozenset(),
+        maximum_expanded_states=1,
+    )
+
+    estimate = search.estimate_remaining_steps(
+        node=SearchNode(
+            state=replace(start_state, robot_location="desk_1"),
+            is_earlier_stage_reached=True,
+        )
+    )
+
+    assert estimate == 0
+
+
+def test_planner_gives_up_on_a_goal_it_cannot_reach(
+    allowed_identifiers: frozenset[str],
+    world_graph: WorldGraph,
+    start_state: SymbolicState,
+) -> None:
+    """
+    No step brings the robot to a place the world lacks, so the search stops at its
+    limit.
+    """
+    goal = InstructionGoal(
+        commands=(
+            CommandGoal(
+                stages=((RobotAtGoal(target_identifiers=names("garage_1")),),),
+                vocabulary=CommandVocabulary(
+                    location_identifiers=names("desk_1", "side_table_1")
+                ),
+            ),
+        )
+    )
+    planner = AStarPlanner(world_graph=world_graph, maximum_expanded_states=50)
+
+    plan = planner.plan_instruction(
+        goal=goal, state=start_state, allowed_identifiers=allowed_identifiers
+    )
+
+    assert plan is None
