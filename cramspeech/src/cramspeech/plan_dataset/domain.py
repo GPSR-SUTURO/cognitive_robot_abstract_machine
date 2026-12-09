@@ -41,7 +41,7 @@ from cramspeech.plan_dataset.plan_language import (
     SayToken,
 )
 from cramspeech.plan_dataset.world import (
-    ObjectNode,
+    HouseholdItemNode,
     PlaceCapability,
     PlaceNode,
     WorldGraph,
@@ -887,6 +887,17 @@ class ActionTransitionEngine:
         return frozenset(room.identifier for room in self.world_graph.rooms)
 
     @cached_property
+    def items_by_identifier(self) -> dict[str, HouseholdItemNode]:
+        """
+        Every object of the world, the held ones included, by identifier in the order
+        the world lists them, which is the order a search finds them in.
+        """
+        return {
+            item.identifier: item
+            for item in (*self.world_graph.objects, *self.world_graph.held_objects)
+        }
+
+    @cached_property
     def location_identifiers(self) -> frozenset[str]:
         """
         The identifiers of the rooms and the places of the world.
@@ -942,7 +953,7 @@ class ActionTransitionEngine:
         ) or any(
             arguments[keyword] not in allowed_identifiers
             and (
-                arguments[keyword] in self.world_graph.objects_by_identifier
+                arguments[keyword] in self.items_by_identifier
                 or arguments[keyword] in self.oracle.read_people(state=state)
             )
             for keyword in (PlanKeyword.OBJECT, PlanKeyword.PERSON)
@@ -954,7 +965,7 @@ class ActionTransitionEngine:
     # %% looking
     def perceive_objects(
         self, *, state: SymbolicState, words: str
-    ) -> tuple[ObjectNode, ...]:
+    ) -> tuple[HouseholdItemNode, ...]:
         """
         :param state: The current moment.
         :param words: Spoken words for objects.
@@ -963,13 +974,13 @@ class ActionTransitionEngine:
         """
         places = self.oracle.read_object_places(state=state)
         return tuple(
-            self.world_graph.objects_by_identifier[identifier]
-            for identifier, location in places.items()
-            if words.casefold()
-            in self.world_graph.objects_by_identifier[identifier].names
-            and state.is_reachable(location=location)
+            item
+            for identifier, item in self.items_by_identifier.items()
+            if identifier in places
+            and words.casefold() in item.names
+            and state.is_reachable(location=places[identifier])
             and self.is_in_sight(
-                state=state, location_identifier=location.location_identifier
+                state=state, location_identifier=places[identifier].location_identifier
             )
         )
 
@@ -1147,10 +1158,7 @@ class ActionTransitionEngine:
             return FailureKind.HAND_NOT_EMPTY
         places = self.oracle.read_object_places(state=state)
         candidates = state.discovered_identifiers.get(step.object_name.casefold())
-        if (
-            candidates is None
-            and step.object_name not in self.world_graph.objects_by_identifier
-        ):
+        if candidates is None and step.object_name not in self.items_by_identifier:
             return FailureKind.OBJECT_NOT_DISCOVERED
         identifier = step.object_name if candidates is None else candidates[0]
         if identifier not in places:

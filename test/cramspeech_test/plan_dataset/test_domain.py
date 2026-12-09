@@ -296,6 +296,62 @@ def test_comparing_search_leaves_the_type_of_the_object_it_found(
     assert state.robot_location == "side_table_1"
 
 
+def test_search_finds_objects_in_the_order_of_the_world(
+    world_graph: WorldGraph, start_state: SymbolicState
+) -> None:
+    """
+    With the fridge open, a search for food in the kitchen finds the apple first and
+    then the tomato, as the world lists them, in every run.
+    """
+    engine = ActionTransitionEngine(world_graph=world_graph, oracle=TruthOracle())
+
+    state = run_steps(
+        engine=engine,
+        state=start_state,
+        steps=[
+            NavigateToLocationStep(location_name="fridge_1"),
+            OpenStep(location_name="fridge_1"),
+            NavigateToLocationStep(location_name="kitchen_1"),
+            FindObjectStep(object_name="food"),
+        ],
+        allowed_identifiers=reveal_everything(world_graph=world_graph),
+    )
+
+    assert state.discovered_objects == {
+        Discovery(words="food", found_identifiers=("apple_1", "tomato_1"))
+    }
+
+
+def test_object_held_at_the_start_can_be_found_once_put_down(
+    world_graph: WorldGraph,
+) -> None:
+    """
+    The cup the robot starts with lies on the table after the robot put it there.
+    """
+    held_world = replace(
+        world_graph,
+        held_objects=(HouseholdItemNode(identifier="cup_1", label="cup"),),
+    )
+    engine = ActionTransitionEngine(world_graph=held_world, oracle=TruthOracle())
+
+    state = run_steps(
+        engine=engine,
+        state=SymbolicState.from_world_graph(
+            world_graph=held_world,
+            robot_location="kitchen_1",
+            operator_location="kitchen_1",
+        ),
+        steps=[
+            NavigateToLocationStep(location_name="side_table_1"),
+            PlaceStep(object_name="cup_1", location_name="side_table_1"),
+            CountObjectsStep(object_name="cup"),
+        ],
+        allowed_identifiers=reveal_everything(world_graph=held_world) | {"cup_1"},
+    )
+
+    assert state.last_result == "1"
+
+
 # %% steps that cannot run
 @pytest.mark.parametrize(
     ("oracle", "steps", "unrevealed", "expected_failure"),
