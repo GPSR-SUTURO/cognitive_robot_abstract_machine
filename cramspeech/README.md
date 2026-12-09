@@ -54,6 +54,7 @@ looks it up with the world query tool:
 from pathlib import Path
 
 from cramspeech.inference.plan_model import PlanModel
+from cramspeech.plan_dataset.exceptions import PlanLanguageError
 
 plan_model = PlanModel(model_path=Path("plan-q4.gguf"))
 
@@ -63,6 +64,8 @@ conversation = plan_model.plan_instruction(
     world_graph=world_graph,          # the map, for example from WorldGraphReader
     robot_location="kitchen_1",
 )
+if isinstance(conversation, PlanLanguageError):  # a turn was cut off
+    raise conversation
 for exchange in conversation.exchanges:          # what the model looked up
     print(exchange.turn.queries, exchange.responses)
 print(conversation.plan_turn.plan.to_python_text())
@@ -72,6 +75,8 @@ print(conversation.plan_turn.plan.to_python_text())
   language. A plan names only the robot location and the rooms and places an answer showed.
 - After `maximum_query_turn_count` turns of queries, the model has to give the plan.
 - The model is loaded on the first instruction and then kept.
+- A turn that reaches `maximum_turn_token_count` is cut off, and `plan_instruction` returns why
+  its text is no tool call and no plan instead of the conversation.
 
 ## Training data
 
@@ -90,6 +95,32 @@ gpsr-export-dataset --archive-directory data/procthor_houses/_archives \
   and 30 on the CRAM maps. `manifest.json` holds the SHA-256 digest of every file.
 - No house and no instruction is in two splits. The same seed writes the same bytes.
 - It needs the extra `dataset`. Reading the files back with `TaskBundle.read_json_lines` does not.
+
+## Evaluation
+
+`InteractiveEpisodeEvaluator` lets a planner plan the episodes of a split with the world query
+tool and runs each plan on the truth of its world. `GeneralQuestionSuite` asks 30 questions
+without the planning header, to show whether training made the model forget what it knew:
+
+```python
+from pathlib import Path
+
+from cramspeech.inference.plan_model import PlanModel
+from cramspeech.plan_dataset.dataset import TaskBundle
+from cramspeech.plan_training.evaluation import (
+    GeneralQuestionSuite,
+    InteractiveEpisodeEvaluator,
+)
+
+plan_model = PlanModel(model_path=Path("plan-q4.gguf"))
+episodes = TaskBundle.read_json_lines(path=Path("data/gpsr_planner_dataset/benchmark.jsonl"))
+summary = InteractiveEpisodeEvaluator(planner=plan_model).evaluate_episodes(episodes=episodes)
+print(summary.goal_success_share, summary.mean_reward, summary.mean_query_count)
+print(GeneralQuestionSuite.from_resource().measure_correct_share(answerer=plan_model))
+```
+
+- A plan may name a room or place only where the robot stands or after an answer showed it.
+- A plan may make as many queries as the oracle conversation of its episode without losing reward.
 
 ## Setup
 

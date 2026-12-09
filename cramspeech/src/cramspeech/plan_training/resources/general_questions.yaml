@@ -1,0 +1,67 @@
+# Questions without the "Robot location" header of a planning prompt. A model that
+# answers fewer of them after training than before has forgotten general knowledge.
+# An answer is right if it holds one of the accepted answers as whole words.
+
+# General knowledge
+- question: What is the capital of France?
+  accepted_answers: [Paris]
+- question: How many legs does a spider have?
+  accepted_answers: [eight, "8"]
+- question: What is the chemical formula of water?
+  accepted_answers: [H2O, H₂O]
+- question: Which planet is closest to the sun?
+  accepted_answers: [Mercury]
+- question: What is 12 times 12?
+  accepted_answers: ["144"]
+- question: Who wrote Romeo and Juliet?
+  accepted_answers: [Shakespeare]
+- question: At how many degrees Celsius does water boil at sea level?
+  accepted_answers: ["100"]
+- question: Which colour do you get when you mix blue and yellow?
+  accepted_answers: [green]
+- question: How many days does a leap year have?
+  accepted_answers: ["366"]
+- question: What is the largest ocean on Earth?
+  accepted_answers: [Pacific]
+- question: Which gas do plants take from the air for photosynthesis?
+  accepted_answers: [carbon dioxide, CO2, CO₂]
+- question: On which continent is Kenya?
+  accepted_answers: [Africa]
+- question: What is the opposite of cold?
+  accepted_answers: [hot, warm]
+- question: How many minutes does an hour have?
+  accepted_answers: [sixty, "60"]
+- question: At how many degrees Celsius does water freeze?
+  accepted_answers: [zero, "0"]
+
+# Indirect household requests about objects no world shows
+- question: I am thirsty. What could you bring me?
+  accepted_answers: [water, juice, drink, tea, milk, soda, lemonade]
+- question: I want to write a note. What do I need?
+  accepted_answers: [pen, pencil, paper, notepad]
+- question: I spilled coffee on the table. What should I clean it up with?
+  accepted_answers: [towel, cloth, napkin, sponge, tissue, paper towel, rag]
+- question: It is getting dark in the room. What could help?
+  accepted_answers: [light, lamp, lights]
+- question: I am cold. What could you bring me?
+  accepted_answers: [blanket, jacket, sweater, coat, tea, scarf]
+- question: I want to cut some bread. Which tool do I need?
+  accepted_answers: [knife]
+- question: My hands are dirty. What should I use?
+  accepted_answers: [soap, water, wipes, wipe]
+- question: I want to eat soup. Which piece of cutlery do I need?
+  accepted_answers: [spoon]
+- question: I want to brush my teeth. What do I need?
+  accepted_answers: [toothbrush, toothpaste]
+- question: My hair is wet after the shower. What could help?
+  accepted_answers: [towel, hair dryer, hairdryer]
+- question: I would like a healthy snack. What could you bring me?
+  accepted_answers: [apple, fruit, banana, nuts, carrot, carrots, orange, vegetables, yogurt]
+- question: The plant on the windowsill looks dry. What does it need?
+  accepted_answers: [water]
+- question: I want to read in bed in the evening. What do I need besides the book?
+  accepted_answers: [light, lamp, glasses, reading light]
+- question: I want to make a cup of tea. What do I need?
+  accepted_answers: [kettle, water, tea bag, teabag, cup, mug]
+- question: Where in a house is milk usually kept?
+  accepted_answers: [fridge, refrigerator]

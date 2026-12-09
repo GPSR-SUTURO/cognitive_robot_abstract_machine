@@ -20,11 +20,14 @@ from typing_extensions import Any, get_args, get_type_hints
 from cramspeech.plan_dataset.dataset import (
     AssistantTurn,
     ChatMarkup,
+    ChatMessage,
+    ChatRole,
+    InstructionPlanner,
     MultiTurnChatFormatter,
     PlanningConversation,
     PlanTurn,
     QueryExchange,
-    QueryTurn,
+    QuestionAnswerer,
     ReasoningFormat,
     ToolCallField,
     ToolName,
@@ -304,7 +307,7 @@ class ComputeDevice(IntEnum):
 
 
 @dataclass(kw_only=True)
-class PlanModel:
+class PlanModel(InstructionPlanner, QuestionAnswerer):
     """
     Turns a spoken instruction into a plan with a language model in GGUF format, which
     looks up the world before it names a location.
@@ -327,7 +330,13 @@ class PlanModel:
 
     maximum_turn_token_count: int = 1024
     """
-    The most tokens the model writes in one turn.
+    The most tokens the model writes in one turn. A turn cut off here is no tool call
+    and no plan, which ends planning.
+    """
+
+    maximum_answer_token_count: int = 256
+    """
+    The most tokens the model writes in the answer to a question.
     """
 
     maximum_query_turn_count: int = 8
@@ -382,17 +391,7 @@ class PlanModel:
         world_graph: WorldGraph,
         robot_location: str,
         open_containers: frozenset[str] = frozenset(),
-    ) -> PlanningConversation:
-        """
-        :param instruction: The spoken instruction.
-        :param world_graph: The world as the map shows it.
-        :param robot_location: The room or place the robot stands at.
-        :param open_containers: The places that stand open.
-        :return: The queries of the model, their answers and the plan, which names only
-            the robot location and locations an answer showed.
-        :raises PlanLanguageError: If a turn reached :attr:`maximum_turn_token_count`,
-            so its text is cut off.
-        """
+    ) -> PlanningConversation | PlanLanguageError:
         engine = WorldQueryEngine(
             world_graph=world_graph,
             open_containers=open_containers,
@@ -414,6 +413,8 @@ class PlanModel:
                     allow_queries=len(exchanges) < self.maximum_query_turn_count,
                 ),
             )
+            if isinstance(turn, PlanLanguageError):
+                return turn
             if isinstance(turn, PlanTurn):
                 return PlanningConversation(
                     instruction=instruction,
@@ -432,24 +433,49 @@ class PlanModel:
 
     def write_turn(
         self, *, prompt: str, grammar: AgentTurnGrammar
-    ) -> QueryTurn | PlanTurn:
+    ) -> AssistantTurn | PlanLanguageError:
         """
         :param prompt: The conversation so far, ending where the next turn begins.
         :param grammar: What the turn may write.
-        :return: The turn the model writes.
-        :raises PlanLanguageError: If the text of the turn is cut off.
+        :return: The turn the model writes, or why its text is cut off.
+        """
+        return AssistantTurn.read_text(
+            text=self.complete_text(
+                prompt=prompt,
+                maximum_token_count=self.maximum_turn_token_count,
+                grammar=LlamaGrammar.from_string(grammar.to_gbnf_text(), verbose=False),
+            ),
+            reasoning_format=self.reasoning_format,
+        )
+
+    def answer_question(self, *, question: str) -> str:
+        return self.complete_text(
+            prompt=self.formatter.render_chat_prompt(
+                messages=[ChatMessage(role=ChatRole.USER, text=question)]
+            ),
+            maximum_token_count=self.maximum_answer_token_count,
+        )
+
+    def complete_text(
+        self,
+        *,
+        prompt: str,
+        maximum_token_count: int,
+        grammar: LlamaGrammar | None = None,
+    ) -> str:
+        """
+        :param prompt: The chat so far, ending where the next assistant message begins.
+        :param maximum_token_count: The most tokens the model writes.
+        :param grammar: What the model may write, or none to let it write anything.
+        :return: What the model writes until the message ends.
         """
         completion = self.language_model.create_completion(
             prompt=prompt,
-            max_tokens=self.maximum_turn_token_count,
+            max_tokens=maximum_token_count,
             temperature=self.greedy_temperature,
             repeat_penalty=self.no_repetition_penalty,
-            grammar=LlamaGrammar.from_string(grammar.to_gbnf_text(), verbose=False),
+            grammar=grammar,
+            stop=[ChatMarkup.MESSAGE_END],
         )
         [choice] = completion[CompletionKey.CHOICES]
-        turn = AssistantTurn.read_text(
-            text=choice[CompletionKey.TEXT], reasoning_format=self.reasoning_format
-        )
-        if isinstance(turn, PlanLanguageError):
-            raise turn
-        return turn
+        return choice[CompletionKey.TEXT]

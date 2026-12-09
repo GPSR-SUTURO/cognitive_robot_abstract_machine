@@ -41,6 +41,7 @@ include = ["cramspeech*"]
 
 [tool.setuptools.package-data]
 "cramspeech.plan_dataset" = ["resources/*"]
+"cramspeech.plan_training" = ["resources/*"]
 
 [dependency-groups]
 workspace = [

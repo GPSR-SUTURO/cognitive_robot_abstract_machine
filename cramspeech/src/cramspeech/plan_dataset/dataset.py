@@ -449,6 +449,69 @@ class PlanningConversation:
     The last turn, with the plan.
     """
 
+    @property
+    def queries(self) -> tuple[WorldQuery, ...]:
+        """
+        Every query of the conversation, in the order the model asks them.
+        """
+        return tuple(
+            query for exchange in self.exchanges for query in exchange.turn.queries
+        )
+
+
+class InstructionPlanner(ABC):
+    """
+    Turns an instruction into a plan after it has looked up the world.
+    """
+
+    @abstractmethod
+    def plan_instruction(
+        self,
+        *,
+        instruction: str,
+        world_graph: WorldGraph,
+        robot_location: str,
+        open_containers: frozenset[str] = frozenset(),
+    ) -> PlanningConversation | PlanLanguageError:
+        """
+        :param instruction: The spoken instruction.
+        :param world_graph: The world as the map shows it.
+        :param robot_location: The room or place the robot stands at.
+        :param open_containers: The places that stand open.
+        :return: The queries, their answers and the plan, or why a turn is no tool call
+            and no plan.
+        """
+
+
+class QuestionAnswerer(ABC):
+    """
+    Answers a question that has nothing to do with planning.
+    """
+
+    @abstractmethod
+    def answer_question(self, *, question: str) -> str:
+        """
+        :param question: A question in a chat without the header of a planning prompt.
+        :return: The answer as text.
+        """
+
+
+@dataclass(frozen=True, kw_only=True)
+class ChatMessage:
+    """
+    One message of a chat.
+    """
+
+    role: ChatRole
+    """
+    Who writes the message.
+    """
+
+    text: str
+    """
+    What the message says.
+    """
+
 
 @dataclass(kw_only=True)
 class MultiTurnChatFormatter:
@@ -498,38 +561,49 @@ class MultiTurnChatFormatter:
             the robot stands, and the answers to the calls of one turn share one user
             message.
         """
-        messages = (
-            []
-            if self.system_prompt is None
-            else [(ChatRole.SYSTEM, self.system_prompt)]
-        )
-        messages.append(
-            (
-                ChatRole.USER,
-                f"{PromptHeader.ROBOT_LOCATION}: {robot_location}\n{instruction}",
+        messages = [
+            ChatMessage(
+                role=ChatRole.USER,
+                text=f"{PromptHeader.ROBOT_LOCATION}: {robot_location}\n{instruction}",
             )
-        )
+        ]
         for exchange in exchanges:
             messages.append(
-                (
-                    ChatRole.ASSISTANT,
-                    exchange.turn.render_text(reasoning_format=self.reasoning_format),
+                ChatMessage(
+                    role=ChatRole.ASSISTANT,
+                    text=exchange.turn.render_text(
+                        reasoning_format=self.reasoning_format
+                    ),
                 )
             )
             messages.append(
-                (
-                    ChatRole.USER,
-                    "\n".join(
+                ChatMessage(
+                    role=ChatRole.USER,
+                    text="\n".join(
                         f"{ChatMarkup.TOOL_RESPONSE_START}\n{response}\n"
                         f"{ChatMarkup.TOOL_RESPONSE_END}"
                         for response in exchange.responses
                     ),
                 )
             )
+        return self.render_chat_prompt(messages=messages)
+
+    def render_chat_prompt(self, *, messages: Sequence[ChatMessage]) -> str:
+        """
+        :param messages: The messages so far, without the system message.
+        :return: The system message, if any, and the messages, each closed by its end
+            tag and a line feed, and the opening of the next assistant turn.
+        """
+        system_messages = (
+            ()
+            if self.system_prompt is None
+            else (ChatMessage(role=ChatRole.SYSTEM, text=self.system_prompt),)
+        )
         return (
             "".join(
-                f"{ChatMarkup.MESSAGE_START}{role}\n{text}{ChatMarkup.MESSAGE_END}\n"
-                for role, text in messages
+                f"{ChatMarkup.MESSAGE_START}{message.role}\n{message.text}"
+                f"{ChatMarkup.MESSAGE_END}\n"
+                for message in (*system_messages, *messages)
             )
             + f"{ChatMarkup.MESSAGE_START}{ChatRole.ASSISTANT}\n"
         )

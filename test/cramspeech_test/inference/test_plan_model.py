@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 from cramspeech.inference.plan_model import PlanModel
 from cramspeech.plan_dataset.dataset import (
+    ChatMessage,
+    ChatRole,
     MultiTurnChatFormatter,
     PlanningConversation,
     PlanTurn,
@@ -96,7 +98,7 @@ def test_model_queries_the_world_and_then_plans(kitchen: WorldGraph) -> None:
     )
 
 
-def test_cut_off_turn_raises(kitchen: WorldGraph) -> None:
+def test_cut_off_turn_is_returned_as_an_error(kitchen: WorldGraph) -> None:
     """
     A turn that stops in the middle of a call is no plan, and planning stops.
     """
@@ -105,9 +107,31 @@ def test_cut_off_turn_raises(kitchen: WorldGraph) -> None:
         turns=['navigate(location="table_1"']
     )
 
-    with pytest.raises(MalformedPlanStatement):
-        plan_model.plan_instruction(
-            instruction="Go to the table.",
-            world_graph=kitchen,
-            robot_location="kitchen_1",
+    conversation = plan_model.plan_instruction(
+        instruction="Go to the table.",
+        world_graph=kitchen,
+        robot_location="kitchen_1",
+    )
+
+    assert isinstance(conversation, MalformedPlanStatement)
+
+
+# %% Questions
+def test_question_is_asked_without_the_planning_header() -> None:
+    """
+    A question is the only user message, and the answer is what the model writes.
+    """
+    plan_model = PlanModel(model_path=Path("plan_model.gguf"))
+    language_model = LanguageModelWritingTurns(turns=["Paris."])
+    plan_model.language_model = language_model
+
+    answer = plan_model.answer_question(question="What is the capital of France?")
+
+    assert answer == "Paris."
+    assert language_model.prompts == [
+        MultiTurnChatFormatter().render_chat_prompt(
+            messages=[
+                ChatMessage(role=ChatRole.USER, text="What is the capital of France?")
+            ]
         )
+    ]
