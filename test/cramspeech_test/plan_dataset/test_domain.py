@@ -17,6 +17,7 @@ from cramspeech.plan_dataset.domain import (
     Discovery,
     EscortRecord,
     FailureKind,
+    FoundOutRecord,
     GuestName,
     GuestSpawner,
     ObjectLocation,
@@ -935,6 +936,9 @@ def test_robot_tells_the_operator_what_a_guest_wears(
         ),
         speech_log=(
             SpokenRecord(listener_name=PersonName.OPERATOR, text="red jacket"),
+        ),
+        found_out_log=(
+            FoundOutRecord(person_name=GuestName.ANGEL, feature=PersonFeature.CLOTHING),
         ),
     )
 

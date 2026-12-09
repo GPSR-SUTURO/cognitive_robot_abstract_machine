@@ -82,6 +82,17 @@ class PlaceCapability(StrEnum):
     """
 
 
+class ObjectWord(StrEnum):
+    """
+    The words that name any object.
+    """
+
+    OBJECT = "object"
+    """
+    Any object the robot can pick up, as the official command generator says it.
+    """
+
+
 # %% graph
 @dataclass(frozen=True, kw_only=True)
 class RoomNode:
@@ -181,6 +192,14 @@ class ObjectNode(HouseholdItemNode):
     Whether the object is inside a place that opens, so that it is out of sight while
     the place is closed. An object on top of such a place is not enclosed.
     """
+
+    @property
+    def names(self) -> frozenset[str]:
+        """
+        Differs from :attr:`HouseholdItemNode.names` in adding *object*, which names any
+        object.
+        """
+        return super().names | {ObjectWord.OBJECT}
 
 
 @dataclass(frozen=True, kw_only=True)

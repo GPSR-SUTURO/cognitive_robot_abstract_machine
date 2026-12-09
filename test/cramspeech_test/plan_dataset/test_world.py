@@ -27,6 +27,7 @@ from cramspeech.plan_dataset.world import (
         (WorldQuery(object_name="knife_1"), ["side_table_1"]),
         (WorldQuery(object_name="bowl"), ["fridge_1"]),
         (WorldQuery(object_name="fruit"), ["side_table_1", "desk_1"]),
+        (WorldQuery(object_name="object"), ["side_table_1", "desk_1", "fridge_1"]),
         (WorldQuery(capability=PlaceCapability.OPENABLE), ["fridge_1"]),
         (WorldQuery(room="kitchen", object_name="fruit"), ["side_table_1"]),
     ],

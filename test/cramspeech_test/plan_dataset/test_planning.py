@@ -23,6 +23,7 @@ from cramspeech.plan_dataset.exceptions import (
     MalformedPlanStatement,
 )
 from cramspeech.plan_dataset.plan_language import (
+    ObjectSuperlative,
     PersonFeature,
     PersonName,
     PlanAction,
@@ -33,12 +34,14 @@ from cramspeech.plan_dataset.planning import (
     CommandGoal,
     CommandSearch,
     CommandVocabulary,
+    ComparisonRequest,
     CompletedPlan,
     CountRequest,
     ContainersLeftOpen,
     ContainerStateGoal,
     EntityFoundGoal,
     FailedStep,
+    FeatureFoundOutGoal,
     GoalAtom,
     InstructionGoal,
     ObjectCarriedGoal,
@@ -460,6 +463,60 @@ def test_escort_atom_is_reached_exactly_when_its_fact_holds(
     plan_text = write_plan(
         'find(person="person wearing an orange coat")',
         'guide(person="person wearing an orange coat", destination="bedroom_1")',
+    )
+
+    report = verify_single_command(
+        plan_verifier=plan_verifier,
+        allowed_identifiers=allowed_identifiers,
+        state=guest_state,
+        atom=atom,
+        plan_text=plan_text,
+    )
+
+    assert report == completed_single_command(
+        plan_text=plan_text, is_reached=is_reached
+    )
+
+
+@pytest.mark.parametrize(
+    ("atom", "is_reached"),
+    [
+        pytest.param(
+            FeatureFoundOutGoal(
+                person_names=names(GuestName.JANE), feature=PersonFeature.POSE
+            ),
+            True,
+            id="pose of the person",
+        ),
+        pytest.param(
+            FeatureFoundOutGoal(
+                person_names=names(GuestName.JANE), feature=PersonFeature.NAME
+            ),
+            False,
+            id="another feature",
+        ),
+        pytest.param(
+            FeatureFoundOutGoal(
+                person_names=names(GuestName.ANGEL), feature=PersonFeature.POSE
+            ),
+            False,
+            id="pose of another person",
+        ),
+    ],
+)
+def test_feature_atom_is_reached_exactly_when_its_fact_holds(
+    plan_verifier: PlanVerifier,
+    allowed_identifiers: frozenset[str],
+    guest_state: SymbolicState,
+    atom: GoalAtom,
+    is_reached: bool,
+) -> None:
+    """
+    The robot finds Jane in the kitchen and finds out her pose.
+    """
+    plan_text = write_plan(
+        'find(person="person wearing an orange coat")',
+        'find_out(person="person wearing an orange coat", feature="pose")',
     )
 
     report = verify_single_command(
@@ -1463,6 +1520,67 @@ def test_planner_counts_where_the_command_asks(
     assert plan.to_python_text() == write_plan(
         'navigate(location="kitchen_1")',
         'count(object="knife")',
+        'navigate(person="operator")',
+        'say(text="<result>")',
+    )
+    assert plan_verifier.verify_plan(
+        plan_text=plan.to_python_text(),
+        goal=goal,
+        state=state,
+        allowed_identifiers=allowed_identifiers,
+    ) == CompletedPlan(step_count=4, reached_command_count=1, command_count=1)
+
+
+def test_planner_compares_where_the_command_asks(
+    planner: AStarPlanner,
+    plan_verifier: PlanVerifier,
+    allowed_identifiers: frozenset[str],
+) -> None:
+    """
+    The robot and the operator are in the bedroom, and the command asks for the biggest
+    fruit on the side table.
+
+    Comparing the orange on the desk would be shorter and name another type.
+    """
+    state = SymbolicState.from_world_graph(
+        world_graph=planner.world_graph,
+        robot_location="bedroom_1",
+        operator_location="bedroom_1",
+    )
+    goal = InstructionGoal(
+        commands=(
+            CommandGoal(
+                stages=(
+                    (
+                        SpeechDeliveredGoal(
+                            texts=names("apple", SayToken.RESULT),
+                            listener_names=names(PersonName.OPERATOR),
+                        ),
+                    ),
+                ),
+                vocabulary=CommandVocabulary(
+                    location_identifiers=names("side_table_1"),
+                    object_comparisons=frozenset(
+                        {
+                            ComparisonRequest(
+                                words="fruit",
+                                location_identifier="side_table_1",
+                                superlative=ObjectSuperlative.BIGGEST,
+                            )
+                        }
+                    ),
+                ),
+            ),
+        )
+    )
+
+    plan = planner.plan_instruction(
+        goal=goal, state=state, allowed_identifiers=allowed_identifiers
+    )
+
+    assert plan.to_python_text() == write_plan(
+        'navigate(location="side_table_1")',
+        'find(object="fruit", superlative="biggest")',
         'navigate(person="operator")',
         'say(text="<result>")',
     )

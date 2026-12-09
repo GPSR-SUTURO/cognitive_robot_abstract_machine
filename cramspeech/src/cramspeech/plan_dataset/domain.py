@@ -461,6 +461,30 @@ class PersonState:
         return " ".join(words) if words else None
 
     @cached_property
+    def plural_clothing(self) -> str | None:
+        """
+        The clothing of several people who dress alike, such as *red jackets*, or none
+        unless both color and garment are known.
+        """
+        if self.clothing_color is None or self.clothing_item is None:
+            return None
+        return f"{self.clothing}s"
+
+    @cached_property
+    def clothing_description(self) -> PersonDescription | None:
+        """
+        The words of the official command generator for the people who wear this
+        clothing, or none unless both color and garment are known.
+        """
+        if self.plural_clothing is None:
+            return None
+        article = "an" if self.clothing[0] in "aeiou" else "a"
+        return PersonDescription(
+            singular=f"person wearing {article} {self.clothing}",
+            plural=f"people wearing {self.plural_clothing}",
+        )
+
+    @cached_property
     def spoken_names(self) -> frozenset[str]:
         """
         Every group of words that fits the person, in lower case: the name, *person*
@@ -470,15 +494,8 @@ class PersonState:
         descriptions = [
             self.gesture_descriptions.get(self.gesture),
             self.posture_descriptions.get(self.posture),
+            self.clothing_description,
         ]
-        if self.clothing_color is not None and self.clothing_item is not None:
-            article = "an" if self.clothing[0] in "aeiou" else "a"
-            descriptions.append(
-                PersonDescription(
-                    singular=f"person wearing {article} {self.clothing}",
-                    plural=f"people wearing {self.clothing}s",
-                )
-            )
         anyone = () if self.name == PersonName.OPERATOR else (PersonWord.PERSON,)
         return frozenset(
             words.casefold()
@@ -586,6 +603,23 @@ class EscortRecord:
 
 
 @dataclass(frozen=True, kw_only=True)
+class FoundOutRecord:
+    """
+    One feature of a person the robot found out.
+    """
+
+    person_name: str
+    """
+    The name of the person.
+    """
+
+    feature: PersonFeature
+    """
+    The feature.
+    """
+
+
+@dataclass(frozen=True, kw_only=True)
 class SpokenRecord:
     """
     One utterance of the robot.
@@ -673,6 +707,11 @@ class SymbolicState:
     escort_log: tuple[EscortRecord, ...] = ()
     """
     The people the robot followed or guided, in order.
+    """
+
+    found_out_log: tuple[FoundOutRecord, ...] = ()
+    """
+    The features of people the robot found out, in order.
     """
 
     answered_people: tuple[str, ...] = ()
@@ -1354,7 +1393,15 @@ class ActionTransitionEngine:
         )
         if feature is None:
             return FailureKind.FEATURE_UNKNOWN
-        return replace(state, last_result=feature, person_beside_robot=person.name)
+        return replace(
+            state,
+            last_result=feature,
+            person_beside_robot=person.name,
+            found_out_log=(
+                *state.found_out_log,
+                FoundOutRecord(person_name=person.name, feature=step.feature),
+            ),
+        )
 
     def answer_question(
         self, *, state: SymbolicState, step: AnswerQuestionStep

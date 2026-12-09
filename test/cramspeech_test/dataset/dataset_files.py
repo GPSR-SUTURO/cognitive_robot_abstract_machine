@@ -39,3 +39,17 @@ class ProcthorHouseFile(PathEnumeration):
     """
     A house whose only room is an observatory.
     """
+
+
+# %% Official commands
+class OfficialCommandFile(PathEnumeration):
+    """
+    What the official RoboCup@Home command generator writes, kept so that tests check
+    against it without the generator.
+    """
+
+    GPSR_TEMPLATE_PATHS = Path(__file__).parent / "official_gpsr_template_paths.json"
+    """
+    Every path of a GPSR template and its follow-ups at commit ``fa8b9ad``, as a list of
+    lists of names.
+    """

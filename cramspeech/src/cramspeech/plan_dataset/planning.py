@@ -37,6 +37,7 @@ from cramspeech.plan_dataset.plan_language import (
     InstructionPlan,
     NavigateToLocationStep,
     NavigateToPersonStep,
+    ObjectSuperlative,
     OpenStep,
     PersonFeature,
     PersonName,
@@ -256,6 +257,29 @@ class SpeechDeliveredGoal(GoalAtom):
 
 
 @dataclass(frozen=True, kw_only=True)
+class FeatureFoundOutGoal(GoalAtom):
+    """
+    The robot found out a feature of one of the people.
+    """
+
+    person_names: frozenset[str]
+    """
+    The people who count.
+    """
+
+    feature: PersonFeature
+    """
+    The feature.
+    """
+
+    def is_reached(self, *, state: SymbolicState) -> bool:
+        return any(
+            record.person_name in self.person_names and record.feature is self.feature
+            for record in state.found_out_log
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
 class QuestionAnsweredGoal(GoalAtom):
     """
     The robot answered the question of one of the people.
@@ -321,6 +345,29 @@ class CountRequest:
     """
 
 
+@dataclass(frozen=True, kw_only=True, order=True)
+class ComparisonRequest:
+    """
+    What a command asks the robot to compare, and where. The planner compares nowhere
+    else, since the map cannot tell it which object will win.
+    """
+
+    location_identifier: str
+    """
+    The room or place where the robot compares.
+    """
+
+    words: str
+    """
+    The words for the objects to compare.
+    """
+
+    superlative: ObjectSuperlative
+    """
+    The property the winning object has the most or the least of.
+    """
+
+
 @dataclass(frozen=True, kw_only=True)
 class CommandVocabulary:
     """
@@ -358,10 +405,31 @@ class CommandVocabulary:
     The people the command asks to count.
     """
 
+    object_comparisons: frozenset[ComparisonRequest] = frozenset()
+    """
+    The objects the command asks to compare.
+    """
+
     texts: frozenset[str] = frozenset()
     """
     The literal texts the command asks the robot to say.
     """
+
+    def union(self, *, other: CommandVocabulary) -> CommandVocabulary:
+        """
+        :param other: More words and places of the same command.
+        :return: Everything either vocabulary allows.
+        """
+        return CommandVocabulary(
+            location_identifiers=self.location_identifiers | other.location_identifiers,
+            object_names=self.object_names | other.object_names,
+            person_names=self.person_names | other.person_names,
+            features=self.features | other.features,
+            object_counts=self.object_counts | other.object_counts,
+            people_counts=self.people_counts | other.people_counts,
+            object_comparisons=self.object_comparisons | other.object_comparisons,
+            texts=self.texts | other.texts,
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -913,6 +981,13 @@ class CommandSearch:
         return tuple(sorted(self.goal.vocabulary.people_counts))
 
     @cached_property
+    def object_comparisons(self) -> tuple[ComparisonRequest, ...]:
+        """
+        The objects the command asks to compare, in a fixed order.
+        """
+        return tuple(sorted(self.goal.vocabulary.object_comparisons))
+
+    @cached_property
     def described_person_names(self) -> tuple[str, ...]:
         """
         The people the command mentions, in a fixed order. Only they are looked for and
@@ -985,6 +1060,13 @@ class CommandSearch:
             OpenStep(location_name=here),
             CloseStep(location_name=here),
             *(FindObjectStep(object_name=name) for name in self.object_names),
+            *(
+                FindObjectStep(
+                    object_name=request.words, superlative=request.superlative
+                )
+                for request in self.object_comparisons
+                if request.location_identifier == here
+            ),
             *(
                 CountObjectsStep(object_name=request.words)
                 for request in self.object_counts
