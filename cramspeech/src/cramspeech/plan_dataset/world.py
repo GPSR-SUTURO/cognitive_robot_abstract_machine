@@ -241,6 +241,13 @@ class WorldGraph:
     """
 
     @cached_property
+    def rooms_by_identifier(self) -> dict[str, RoomNode]:
+        """
+        The rooms of the world, by their identifiers.
+        """
+        return {room.identifier: room for room in self.rooms}
+
+    @cached_property
     def places_by_identifier(self) -> dict[str, PlaceNode]:
         """
         The places of the world, by their identifiers.
@@ -477,14 +484,13 @@ class WorldQueryEngine:
         """
         :return: Every place of the world with what is visible at it.
         """
-        rooms = {room.identifier: room for room in self.world_graph.rooms}
         visible_objects: defaultdict[str, list[ObjectNode]] = defaultdict(list)
         for item in self.world_graph.objects:
             if not item.is_enclosed or item.place_identifier in self.open_containers:
                 visible_objects[item.place_identifier].append(item)
         return [
             MatchedPlace(
-                room=rooms[place.room_identifier],
+                room=self.world_graph.rooms_by_identifier[place.room_identifier],
                 place=place,
                 is_open=place.identifier in self.open_containers,
                 visible_objects=tuple(visible_objects[place.identifier]),

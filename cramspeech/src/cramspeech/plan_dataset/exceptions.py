@@ -61,6 +61,24 @@ class UnknownPlanStep(PlanLanguageError):
         return "Use one of the actions and keywords of the plan language."
 
 
+@dataclass(kw_only=True)
+class MalformedToolCall(PlanLanguageError):
+    """
+    Raised when an assistant turn calls the world query tool in a form it does not take.
+    """
+
+    tool_call_text: str
+    """
+    The tool calls of the turn as the model wrote them.
+    """
+
+    def error_message(self) -> str:
+        return f"The tool calls {self.tool_call_text!r} are no calls of the world query tool."
+
+    def suggest_correction(self) -> str:
+        return 'Write each call as <tool_call>, a line {"name": "query_world", "arguments": {...}} with string arguments of WorldQuery, and </tool_call>.'
+
+
 # %% worlds
 @dataclass(kw_only=True)
 class UnknownRoomKind(DataclassException):
