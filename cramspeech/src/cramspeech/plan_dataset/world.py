@@ -1,12 +1,16 @@
 """
 The world a plan acts in: the rooms of a house, the places in them and the objects at
-the places.
+the places, and the tool a model asks about them.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from abc import ABC, abstractmethod
+from collections import defaultdict
+from dataclasses import dataclass, field
 from enum import StrEnum
+
+from krrood.entity_query_language.factories import contains, entity, variable_from
 
 
 # %% vocabulary
@@ -89,6 +93,13 @@ class RoomNode:
     What the room is for.
     """
 
+    @property
+    def names(self) -> frozenset[str]:
+        """
+        The names a query finds the room by.
+        """
+        return frozenset({self.identifier, self.kind})
+
 
 @dataclass(frozen=True, kw_only=True)
 class HouseholdItemNode:
@@ -111,6 +122,13 @@ class HouseholdItemNode:
     The words for the more general types it belongs to, the closest first, such as
     ``table`` and ``furniture``.
     """
+
+    @property
+    def names(self) -> frozenset[str]:
+        """
+        The names a query finds the item by.
+        """
+        return frozenset({self.identifier, self.label, *self.category_labels})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -179,3 +197,241 @@ class WorldGraph:
     """
     The objects at all places.
     """
+
+
+# %% query
+@dataclass(frozen=True, kw_only=True)
+class WorldQuery:
+    """
+    A question for the places that pass every given filter.
+    """
+
+    room: str | None = None
+    """
+    The identifier or the kind of the room the place is in.
+    """
+
+    place: str | None = None
+    """
+    The identifier, the type or a more general type of the place.
+    """
+
+    object_name: str | None = None
+    """
+    The identifier, the type or a more general type of an object visible at the place.
+    """
+
+    capability: PlaceCapability | None = None
+    """
+    What the place can be used for.
+    """
+
+
+@dataclass(frozen=True, kw_only=True)
+class MatchedPlace:
+    """
+    A place as the answer to a query shows it.
+    """
+
+    room: RoomNode
+    """
+    The room the place is in.
+    """
+
+    place: PlaceNode
+    """
+    The place itself.
+    """
+
+    is_open: bool
+    """
+    Whether the place stands open.
+    """
+
+    visible_objects: tuple[ObjectNode, ...]
+    """
+    All objects at the place that are not hidden inside it.
+    """
+
+    @property
+    def visible_object_names(self) -> frozenset[str]:
+        """
+        The names a query finds the visible objects by.
+        """
+        return frozenset().union(*(item.names for item in self.visible_objects))
+
+
+@dataclass(frozen=True, kw_only=True)
+class WorldQueryResult:
+    """
+    The answer to a query.
+    """
+
+    matches: tuple[MatchedPlace, ...]
+    """
+    The places the answer names.
+    """
+
+    truncated_count: int
+    """
+    How many further places match but are left out.
+    """
+
+    text: str
+    """
+    The answer as the model reads it.
+    """
+
+
+# %% text of an answer
+@dataclass(kw_only=True)
+class WorldResponseFormatter(ABC):
+    """
+    Writes the answer to a query as text.
+    """
+
+    @abstractmethod
+    def render_query_matches(
+        self, *, matches: tuple[MatchedPlace, ...], truncated_count: int
+    ) -> str:
+        """
+        :param matches: The places to name.
+        :param truncated_count: How many further places match.
+        :return: Text with the identifiers of the places, their rooms and their visible
+            objects, and of nothing else.
+        """
+
+
+@dataclass(kw_only=True)
+class CompactRoomLineFormatter(WorldResponseFormatter):
+    """
+    Writes one line per room, such as ``kitchen_1: fridge_1 [closed], table_1 (cup_1)``.
+    """
+
+    def render_query_matches(
+        self, *, matches: tuple[MatchedPlace, ...], truncated_count: int
+    ) -> str:
+        if not matches:
+            return "No place matches."
+        places_by_room: defaultdict[str, list[str]] = defaultdict(list)
+        for match in matches:
+            places_by_room[match.room.identifier].append(self.render_place(match=match))
+        lines = [
+            f"{room}: {', '.join(places)}" for room, places in places_by_room.items()
+        ]
+        if truncated_count:
+            lines.append(f"More matching places: {truncated_count}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def render_place(*, match: MatchedPlace) -> str:
+        """
+        :param match: The place to name.
+        :return: Its identifier, whether it is open if it opens, and its visible objects.
+        """
+        text = match.place.identifier
+        if PlaceCapability.OPENABLE in match.place.capabilities:
+            text += " [open]" if match.is_open else " [closed]"
+        if match.visible_objects:
+            text += f" ({', '.join(item.identifier for item in match.visible_objects)})"
+        return text
+
+
+# %% query tool
+@dataclass(kw_only=True)
+class WorldQueryEngine:
+    """
+    Answers the queries of one conversation and remembers what it has revealed.
+    """
+
+    world_graph: WorldGraph
+    """
+    The world as the map shows it.
+    """
+
+    open_containers: frozenset[str] = frozenset()
+    """
+    The identifiers of the places that stand open.
+    """
+
+    response_formatter: WorldResponseFormatter = field(
+        default_factory=CompactRoomLineFormatter
+    )
+    """
+    Writes the text of the answers.
+    """
+
+    maximum_returned_places: int = 16
+    """
+    How many places one answer names at most.
+    """
+
+    revealed_location_identifiers: set[str] = field(default_factory=set)
+    """
+    The rooms and places that the answers so far have named.
+    """
+
+    revealed_object_identifiers: set[str] = field(default_factory=set)
+    """
+    The objects that the answers so far have named.
+    """
+
+    def execute_query(self, *, query: WorldQuery) -> WorldQueryResult:
+        """
+        :param query: The filters a place has to pass.
+        :return: The first matching places in the order of the world graph.
+        """
+        all_matches = self.find_matches(query=query)
+        matches = all_matches[: self.maximum_returned_places]
+        for match in matches:
+            self.revealed_location_identifiers |= {
+                match.room.identifier,
+                match.place.identifier,
+            }
+            self.revealed_object_identifiers |= {
+                item.identifier for item in match.visible_objects
+            }
+        truncated_count = len(all_matches) - len(matches)
+        return WorldQueryResult(
+            matches=matches,
+            truncated_count=truncated_count,
+            text=self.response_formatter.render_query_matches(
+                matches=matches, truncated_count=truncated_count
+            ),
+        )
+
+    def find_matches(self, *, query: WorldQuery) -> tuple[MatchedPlace, ...]:
+        """
+        :param query: The filters a place has to pass.
+        :return: All matching places in the order of the world graph.
+        """
+        candidate = variable_from(self.describe_places())
+        matches = entity(candidate)
+        for names, value in (
+            (candidate.room.names, query.room),
+            (candidate.place.names, query.place),
+            (candidate.visible_object_names, query.object_name),
+            (candidate.place.capabilities, query.capability),
+        ):
+            if value is not None:
+                matches = matches.where(contains(names, value))
+        return tuple(matches.evaluate())
+
+    def describe_places(self) -> list[MatchedPlace]:
+        """
+        :return: Every place of the world with what is visible at it.
+        """
+        rooms = {room.identifier: room for room in self.world_graph.rooms}
+        visible_objects: defaultdict[str, list[ObjectNode]] = defaultdict(list)
+        for item in self.world_graph.objects:
+            if not item.is_enclosed or item.place_identifier in self.open_containers:
+                visible_objects[item.place_identifier].append(item)
+        return [
+            MatchedPlace(
+                room=rooms[place.room_identifier],
+                place=place,
+                is_open=place.identifier in self.open_containers,
+                visible_objects=tuple(visible_objects[place.identifier]),
+            )
+            for place in self.world_graph.places
+        ]
