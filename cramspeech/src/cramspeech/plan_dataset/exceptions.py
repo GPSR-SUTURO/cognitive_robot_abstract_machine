@@ -78,3 +78,22 @@ class UnknownRoomKind(DataclassException):
 
     def suggest_correction(self) -> str:
         return "Add the kind to RoomKind."
+
+
+# %% states
+@dataclass(kw_only=True)
+class SeveralObjectsHeld(DataclassException):
+    """
+    Raised when a world has the robot hold more than the one object a plan can carry.
+    """
+
+    object_identifiers: tuple[str, ...]
+    """
+    The objects the robot holds.
+    """
+
+    def error_message(self) -> str:
+        return f"The robot holds {len(self.object_identifiers)} objects: {', '.join(self.object_identifiers)}."
+
+    def suggest_correction(self) -> str:
+        return "Put all but one of the held objects down before the episode starts."

@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import cached_property
 
 from krrood.entity_query_language.factories import contains, entity, variable_from
 
@@ -152,6 +153,17 @@ class PlaceNode(HouseholdItemNode):
     What the place can be used for.
     """
 
+    @property
+    def has_open_surface(self) -> bool:
+        """
+        Whether objects on the place lie in plain sight, since it has a surface and does
+        not open.
+        """
+        return (
+            PlaceCapability.SUPPORTING_SURFACE in self.capabilities
+            and PlaceCapability.OPENABLE not in self.capabilities
+        )
+
 
 @dataclass(frozen=True, kw_only=True)
 class ObjectNode(HouseholdItemNode):
@@ -208,6 +220,20 @@ class WorldGraph:
     """
     The objects in the hands of the robot, which are at no place.
     """
+
+    @cached_property
+    def places_by_identifier(self) -> dict[str, PlaceNode]:
+        """
+        The places of the world, by their identifiers.
+        """
+        return {place.identifier: place for place in self.places}
+
+    @cached_property
+    def objects_by_identifier(self) -> dict[str, ObjectNode]:
+        """
+        The objects at places, by their identifiers.
+        """
+        return {item.identifier: item for item in self.objects}
 
 
 # %% query

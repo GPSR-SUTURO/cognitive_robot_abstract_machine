@@ -14,6 +14,7 @@ from enum import Enum, StrEnum
 from functools import cached_property
 from hashlib import sha256
 from pathlib import Path
+from random import Random
 
 import numpy as np
 from krrood.code_generation.naming import to_snake_case
@@ -32,16 +33,23 @@ from semantic_digital_twin.semantic_annotations.mixins import (
     PartWholeRelationship,
 )
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
+    Apple,
     Armchair,
     Bed,
+    Bottle,
+    Bowl,
+    Cup,
     Door,
     Drawer,
     Furniture,
     Knife,
+    Mug,
+    Plate,
     Room,
     SaltContainer,
     Sink,
     Sponge,
+    Spoon,
     TrashCan,
     TumbleDryer,
 )
@@ -1054,4 +1062,77 @@ class WorldGraphReader:
         return any(
             SupportedBy(supported=item_body, supporting=body)()
             for item_body in item.bodies_with_collision
+        )
+
+
+# %% objects for maps that have none
+@dataclass(kw_only=True)
+class ObjectSpawner:
+    """
+    Puts objects onto the furniture of a world graph that has none, such as a predefined
+    CRAM map.
+    """
+
+    object_classes: tuple[type[IsGraspable], ...] = (
+        Apple,
+        Mug,
+        Cup,
+        Bowl,
+        Bottle,
+        Plate,
+        Spoon,
+    )
+    """
+    The kinds of object put into a map.
+    """
+
+    minimum_object_count: int = 1
+    """
+    The fewest objects put into a map.
+    """
+
+    maximum_object_count: int = 4
+    """
+    The most objects put into a map.
+    """
+
+    def spawn_objects(
+        self, *, world_graph: WorldGraph, random_number_generator: Random
+    ) -> WorldGraph:
+        """
+        :param world_graph: A map.
+        :param random_number_generator: Chooses the objects and their furniture.
+        :return: The graph itself if it has objects or no furniture whose surface lies
+            in plain sight, else the graph with objects on such furniture.
+        """
+        surfaces = [place for place in world_graph.places if place.has_open_surface]
+        if world_graph.objects or not surfaces:
+            return world_graph
+        builder = WorldGraphBuilder(
+            rooms=list(world_graph.rooms),
+            places=list(world_graph.places),
+            held_objects=list(world_graph.held_objects),
+            label_counts=Counter(
+                [
+                    *(room.kind for room in world_graph.rooms),
+                    *(item.label for item in world_graph.places),
+                    *(item.label for item in world_graph.held_objects),
+                ]
+            ),
+        )
+        for _ in range(
+            random_number_generator.randint(
+                self.minimum_object_count, self.maximum_object_count
+            )
+        ):
+            builder.add_object(
+                item_type=HouseholdItemType.from_annotation_class(
+                    annotation_class=random_number_generator.choice(self.object_classes)
+                ),
+                place=random_number_generator.choice(surfaces),
+                is_enclosed=False,
+            )
+        return builder.build(
+            world_identifier=world_graph.world_identifier,
+            source_digest=WorldGraphReader.compute_digest(builder=builder),
         )

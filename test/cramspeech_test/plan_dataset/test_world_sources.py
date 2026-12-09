@@ -5,8 +5,10 @@ Reading worlds into world graphs.
 from __future__ import annotations
 
 import gzip
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from random import Random
 
 import pytest
 from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix
@@ -49,6 +51,7 @@ from cramspeech.plan_dataset.world import (
 )
 from cramspeech.plan_dataset.world_sources import (
     HouseholdItemType,
+    ObjectSpawner,
     ProcthorWorldGraphSource,
     WorldGraphReader,
 )
@@ -682,3 +685,62 @@ def test_held_object_changes_the_digest(pr2_world_copy: World) -> None:
     )
 
     assert graph.source_digest != digest_without_apple
+
+
+# %% objects for maps that have none
+def test_map_without_objects_gets_objects_in_plain_sight(
+    world_graph: WorldGraph,
+) -> None:
+    """
+    Objects go onto the table and the desk, never onto the fridge, which opens.
+    """
+    spawner = ObjectSpawner()
+
+    graph = spawner.spawn_objects(
+        world_graph=replace(world_graph, objects=()),
+        random_number_generator=Random(0),
+    )
+
+    spawned_labels = {
+        HouseholdItemType.from_annotation_class(annotation_class=object_class).label
+        for object_class in spawner.object_classes
+    }
+    assert (
+        spawner.minimum_object_count
+        <= len(graph.objects)
+        <= spawner.maximum_object_count
+    )
+    assert {item.label for item in graph.objects} <= spawned_labels
+    assert {item.place_identifier for item in graph.objects} <= {
+        "side_table_1",
+        "desk_1",
+    }
+    assert len(graph.objects_by_identifier) == len(graph.objects)
+
+
+def test_map_with_objects_stays_as_it_is(world_graph: WorldGraph) -> None:
+    """
+    Only a map without any object gets new ones.
+    """
+    graph = ObjectSpawner().spawn_objects(
+        world_graph=world_graph, random_number_generator=Random(0)
+    )
+
+    assert graph is world_graph
+
+
+def test_map_whose_furniture_all_opens_stays_empty(world_graph: WorldGraph) -> None:
+    """
+    Objects in a closed fridge would be hidden from the map, so none are put there.
+    """
+    fridge_only = replace(
+        world_graph,
+        places=(world_graph.places_by_identifier["fridge_1"],),
+        objects=(),
+    )
+
+    graph = ObjectSpawner().spawn_objects(
+        world_graph=fridge_only, random_number_generator=Random(0)
+    )
+
+    assert graph is fridge_only
