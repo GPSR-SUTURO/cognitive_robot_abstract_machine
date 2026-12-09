@@ -11,6 +11,11 @@
 #   operator     the location of the person who speaks the command
 #   count_objects, count_people, compare_objects, find_out   leave a result to tell
 #   tell, deliver, place, throw_away, escort                 add a fact to the goal
+#   unlocated_object   an object some words name, wherever it is, which later parts act on
+#   held_object        the object in the hand of the robot
+#   container          opens or closes a piece of furniture that opens
+#   answer             answers the question of a person
+#   refuse             asks for something the robot cannot do
 
 words:
   takeVerb: [take, get, grasp, fetch]
@@ -255,3 +260,57 @@ egpsr_templates:
     meanings:
       - {kind: object, object_words: object, location: room, on_floor: true}
       - {kind: throw_away}
+
+# The commands of a household, which the official generator does not know. They are
+# written with the word lists above, and stand alone or follow the other commands.
+household_templates:
+  openContainer:
+    text: "open the {container}"
+    meanings:
+      - {kind: container, location: container, is_open: true}
+  closeContainer:
+    text: "close the {container}"
+    meanings:
+      - {kind: container, location: container, is_open: false}
+  bringMeObj:
+    text: "{bringVerb} me {art} {obj}"
+    meanings:
+      - {kind: unlocated_object, object_words: obj}
+      - {kind: deliver, recipient: operator}
+  putObjOnPlcmt:
+    text: "{placeVerb} {art} {obj} {onLocPrep} the {plcmtLoc}"
+    meanings:
+      - {kind: unlocated_object, object_words: obj}
+      - {kind: place, location: plcmtLoc}
+  placeHeldObj:
+    text: "{placeVerb} the {obj} you are holding {onLocPrep} the {plcmtLoc}"
+    meanings:
+      - {kind: held_object, object_words: obj}
+      - {kind: place, location: plcmtLoc}
+  tellMeTalk:
+    text: "{tellVerb} me {talk}"
+    meanings:
+      - {kind: tell, text: talk, listener: operator}
+  answerMyQuestion:
+    text: "answer my question"
+    meanings:
+      - {kind: answer, listener: operator}
+  answerPrsQuestion:
+    text: "answer the question of the {gestPers_posePers} {inLocPrep} the {room}"
+    meanings:
+      - {kind: person, person_words: gestPers_posePers, location: room}
+      - {kind: answer, listener: person}
+  openSurface:
+    text: "open the {plcmtLoc}"
+    meanings:
+      - {kind: refuse, location: plcmtLoc}
+  takeFurniture:
+    text: "{takeVerb} the {loc}"
+    meanings:
+      - {kind: refuse, location: loc}
+
+# The patterns that turn a command into a polite request, with the command as {command}.
+polite_requests:
+  - "Could you {command}, please?"
+  - "Please {command}."
+  - "Would you {command}?"

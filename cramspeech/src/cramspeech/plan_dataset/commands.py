@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import re
 from abc import ABC, abstractmethod
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import cached_property
+from itertools import count
 from pathlib import Path
 from random import Random
 
@@ -21,16 +23,31 @@ from krrood.entity_query_language.verbalization.morphology import (
 )
 from krrood.patterns.classproperty import classproperty
 from krrood.patterns.path_enumeration import PathEnumeration
-from typing_extensions import Any, Callable
+from krrood.patterns.subclass_safe_generic import SubClassSafeGeneric
+from typing_extensions import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Generic,
+    Iterable,
+    Iterator,
+    TypeVar,
+)
 
 from cramspeech.plan_dataset.domain import (
     ActionTransitionEngine,
+    BeliefOracle,
+    GuestSpawner,
     PersonState,
     PersonWord,
+    Situation,
+    SituationKind,
+    SituationPerturber,
     SymbolicState,
     TruthOracle,
 )
 from cramspeech.plan_dataset.plan_language import (
+    InstructionPlan,
     ObjectSuperlative,
     PersonFeature,
     PersonName,
@@ -38,26 +55,36 @@ from cramspeech.plan_dataset.plan_language import (
     SayToken,
 )
 from cramspeech.plan_dataset.planning import (
+    AStarPlanner,
     CommandGoal,
     CommandVocabulary,
     ComparisonRequest,
+    CompletedPlan,
+    ContainerStateGoal,
     CountRequest,
     EntityFoundGoal,
     FeatureFoundOutGoal,
     GoalAtom,
+    InstructionGoal,
     ObjectDeliveredGoal,
     ObjectPlacedGoal,
     PersonEscortedGoal,
+    PlanVerifier,
+    QuestionAnsweredGoal,
     RobotAtGoal,
     SpeechDeliveredGoal,
 )
 from cramspeech.plan_dataset.world import (
     HouseholdItemNode,
+    ObjectNode,
     ObjectWord,
     PlaceCapability,
     PlaceNode,
     WorldGraph,
 )
+
+if TYPE_CHECKING:
+    from cramspeech.plan_dataset.domain import ObjectLocation
 
 
 # %% resources
@@ -110,6 +137,16 @@ class CommandResourceKey(StrEnum):
     EGPSR_TEMPLATES = "egpsr_templates"
     """
     The EGPSR families.
+    """
+
+    HOUSEHOLD_TEMPLATES = "household_templates"
+    """
+    The household commands, which the official generator does not know.
+    """
+
+    POLITE_REQUESTS = "polite_requests"
+    """
+    The patterns that turn a command into a polite request.
     """
 
     TEXT = "text"
@@ -186,6 +223,11 @@ class LocationSlot(StrEnum):
     Such furniture the command did not name before.
     """
 
+    CONTAINER = "container"
+    """
+    A piece of furniture that opens.
+    """
+
     LOCATION_OR_ROOM = "loc_room"
     """
     A piece of furniture or a room.
@@ -243,6 +285,13 @@ class LocationSlot(StrEnum):
         Whether the slot names only furniture objects lie on in plain sight.
         """
         return self in (LocationSlot.PLACEMENT, LocationSlot.SECOND_PLACEMENT)
+
+    @property
+    def takes_only_containers(self) -> bool:
+        """
+        Whether the slot names only furniture that opens.
+        """
+        return self is LocationSlot.CONTAINER
 
 
 class ObjectWordsSlot(StrEnum):
@@ -402,6 +451,11 @@ class SpokenLocation:
     Whether objects on it lie in plain sight.
     """
 
+    is_openable: bool = False
+    """
+    Whether it is furniture that opens.
+    """
+
     @property
     def is_room(self) -> bool:
         """
@@ -416,6 +470,8 @@ class SpokenLocation:
         """
         if self.is_room:
             return slot.takes_rooms
+        if slot.takes_only_containers:
+            return self.is_openable
         return slot.takes_places and (
             self.has_open_surface or not slot.takes_only_open_surfaces
         )
@@ -582,6 +638,17 @@ class CommandDraft:
     The people the sentence describes, as a planner assumes them.
     """
 
+    assumed_objects: list[ObjectNode] = field(default_factory=list)
+    """
+    The objects the sentence names that the map does not show where it names them.
+    """
+
+    refusal: SayToken | None = None
+    """
+    What the robot says instead of doing what the sentence asks, or none if it can do
+    it.
+    """
+
     named_location_identifiers: set[str] = field(default_factory=set)
     """
     The locations the slots of the command named so far.
@@ -592,9 +659,9 @@ class CommandDraft:
     The location slot that the next object or person fills.
     """
 
-    object_focus: ObjectMention | None = None
+    focus_object_identifiers: frozenset[str] = frozenset()
     """
-    The objects the latest part named.
+    The real and the assumed objects the latest part that named objects named.
     """
 
     person_focus: PersonMention | None = None
@@ -628,13 +695,6 @@ class CommandDraft:
             named_identifiers=self.named_location_identifiers,
         )
 
-    @property
-    def focus_object_identifiers(self) -> frozenset[str]:
-        """
-        The objects the latest part that named objects named.
-        """
-        return frozenset(item.identifier for item in self.object_focus.found_objects)
-
     def addressee_names(self, *, addressee: Addressee) -> frozenset[str]:
         """
         :param addressee: Whom the robot addresses.
@@ -650,12 +710,40 @@ class CommandDraft:
         """
         self.vocabulary = self.vocabulary.union(other=vocabulary)
 
+    @property
+    def needs_world_query(self) -> bool:
+        """
+        Whether the sentence names a place, an object or a person that a planner has to
+        look up.
+        """
+        return bool(
+            self.vocabulary.location_identifiers
+            or self.vocabulary.object_names
+            or self.vocabulary.person_names
+        )
+
     def to_command_goal(self) -> CommandGoal:
         """
-        :return: The goal of the command.
+        :return: The goal of the command, which for a refusal is to say so to the
+            operator.
         """
+        if self.refusal is not None:
+            return CommandGoal(
+                stages=(
+                    (
+                        SpeechDeliveredGoal(
+                            texts=frozenset({self.refusal}),
+                            listener_names=self.addressee_names(
+                                addressee=Addressee.OPERATOR
+                            ),
+                        ),
+                    ),
+                ),
+                vocabulary=CommandVocabulary(texts=frozenset({self.refusal})),
+            )
         return CommandGoal(
             stages=tuple(tuple(stage) for stage in self.stages),
+            assumed_objects=tuple(self.assumed_objects),
             assumed_people=tuple(self.assumed_people),
             vocabulary=self.vocabulary,
         )
@@ -732,6 +820,31 @@ class MeaningKind(StrEnum):
     Read as :class:`EscortMeaning`.
     """
 
+    UNLOCATED_OBJECT = "unlocated_object"
+    """
+    Read as :class:`UnlocatedObjectMeaning`.
+    """
+
+    HELD_OBJECT = "held_object"
+    """
+    Read as :class:`HeldObjectMeaning`.
+    """
+
+    CONTAINER = "container"
+    """
+    Read as :class:`ContainerMeaning`.
+    """
+
+    ANSWER = "answer"
+    """
+    Read as :class:`AnswerMeaning`.
+    """
+
+    REFUSE = "refuse"
+    """
+    Read as :class:`RefusalMeaning`.
+    """
+
 
 class MeaningField(StrEnum):
     """
@@ -793,6 +906,11 @@ class MeaningField(StrEnum):
     Whether the objects lie on the floor.
     """
 
+    IS_OPEN = "is_open"
+    """
+    Whether a container has to stand open or closed.
+    """
+
 
 @dataclass(frozen=True, kw_only=True)
 class Meaning(ABC):
@@ -829,6 +947,11 @@ class Meaning(ABC):
             MeaningKind.PLACE: PlaceMeaning,
             MeaningKind.THROW_AWAY: ThrowAwayMeaning,
             MeaningKind.ESCORT: EscortMeaning,
+            MeaningKind.UNLOCATED_OBJECT: UnlocatedObjectMeaning,
+            MeaningKind.HELD_OBJECT: HeldObjectMeaning,
+            MeaningKind.CONTAINER: ContainerMeaning,
+            MeaningKind.ANSWER: AnswerMeaning,
+            MeaningKind.REFUSE: RefusalMeaning,
         }
 
     @classproperty
@@ -848,6 +971,7 @@ class Meaning(ABC):
             MeaningField.RECIPIENT: Addressee,
             MeaningField.ACTION: PlanAction,
             MeaningField.ON_FLOOR: bool,
+            MeaningField.IS_OPEN: bool,
         }
 
     @classmethod
@@ -907,7 +1031,22 @@ class ObjectMeaning(Meaning):
         if mention is None:
             return False
         draft.slot_values[self.object_words] = mention.slot_text
-        draft.object_focus = mention
+        mapped_objects = binder.mapped_objects_in_sight(mention=mention)
+        assumed_objects = (
+            ()
+            if mapped_objects
+            else (
+                binder.assume_object(
+                    words=mention.words,
+                    place_identifier=mention.search_location_identifier,
+                ),
+            )
+        )
+        draft.assumed_objects.extend(assumed_objects)
+        draft.focus_object_identifiers = frozenset(
+            item.identifier
+            for item in (*mention.found_objects, *mapped_objects, *assumed_objects)
+        )
         draft.add_vocabulary(
             vocabulary=CommandVocabulary(
                 location_identifiers=frozenset(
@@ -946,8 +1085,7 @@ class PersonMeaning(Meaning):
             reference=draft.reference_slot(slot=self.location),
             words_slot=self.person_words,
             walks=self.walks_to is not None,
-            placeholder_name=f"{binder.placeholder_name_prefix} "
-            f"{len(draft.assumed_people) + 1}",
+            placeholder_name=binder.next_placeholder_name(prefix=Placeholder.PERSON),
         )
         if mention is None:
             return False
@@ -1077,7 +1215,7 @@ class CountPeopleMeaning(Meaning):
             reference=draft.reference_slot(slot=self.location),
             words_slot=self.person_words,
             walks=False,
-            placeholder_name=binder.placeholder_name_prefix,
+            placeholder_name=binder.next_placeholder_name(prefix=Placeholder.PERSON),
         )
         if mention is None:
             return False
@@ -1234,6 +1372,10 @@ class DeliverMeaning(Meaning):
     """
 
     def bind(self, *, binder: CommandBinder, draft: CommandDraft) -> bool:
+        if not binder.can_move_objects(
+            object_identifiers=draft.focus_object_identifiers
+        ):
+            return False
         draft.stages[-1].append(
             ObjectDeliveredGoal(
                 object_identifiers=draft.focus_object_identifiers,
@@ -1256,12 +1398,11 @@ class PlaceMeaning(Meaning):
 
     def bind(self, *, binder: CommandBinder, draft: CommandDraft) -> bool:
         objects = draft.focus_object_identifiers
+        if not binder.can_move_objects(object_identifiers=objects):
+            return False
         location = binder.choose_location(
             reference=draft.reference_slot(slot=self.location),
-            excluded_identifiers=frozenset(
-                binder.state.object_places[identifier].location_identifier
-                for identifier in objects
-            ),
+            excluded_identifiers=binder.places_of(object_identifiers=objects),
         )
         if location is None:
             return False
@@ -1292,9 +1433,10 @@ class ThrowAwayMeaning(Meaning):
             if PlaceCapability.TRASH_RECEPTACLE in place.capabilities
         )
         objects = draft.focus_object_identifiers
-        if not trash_cans or any(
-            binder.state.object_places[identifier].location_identifier in trash_cans
-            for identifier in objects
+        if (
+            not trash_cans
+            or not binder.can_move_objects(object_identifiers=objects)
+            or not trash_cans.isdisjoint(binder.places_of(object_identifiers=objects))
         ):
             return False
         draft.stages[-1].append(
@@ -1348,6 +1490,189 @@ class EscortMeaning(Meaning):
                 destination_identifiers=(
                     None if destination is None else frozenset({destination.identifier})
                 ),
+            )
+        )
+        return True
+
+
+@dataclass(frozen=True, kw_only=True)
+class UnlocatedObjectMeaning(Meaning):
+    """
+    The part names an object without saying where it is, which the robot looks for where
+    the map shows objects of that name, or else in the room that fits it best.
+    """
+
+    object_words: ObjectWordsSlot
+    """
+    The slot that names the object.
+    """
+
+    def bind(self, *, binder: CommandBinder, draft: CommandDraft) -> bool:
+        option = binder.choose_unlocated_words(words_slot=self.object_words)
+        if option is None:
+            return False
+        draft.slot_values[self.object_words] = option.slot_text
+        visible_objects = binder.named_objects(
+            words=option.words, places=binder.state.object_places
+        )
+        mapped_objects = binder.named_objects(
+            words=option.words, places=binder.state.believed_object_places
+        )
+        assumed_objects = ()
+        if mapped_objects:
+            location_identifiers = frozenset(
+                binder.state.believed_object_places[item.identifier].location_identifier
+                for item in mapped_objects
+            )
+        elif not visible_objects:
+            draft.refusal = SayToken.NOT_FOUND
+            location_identifiers = frozenset()
+        else:
+            room_identifier = binder.plausible_room_identifier(
+                visible_objects=visible_objects
+            )
+            if room_identifier is None:
+                return False
+            assumed_objects = (
+                binder.assume_object(
+                    words=option.words, place_identifier=room_identifier
+                ),
+            )
+            location_identifiers = frozenset({room_identifier})
+        draft.assumed_objects.extend(assumed_objects)
+        draft.focus_object_identifiers = frozenset(
+            item.identifier
+            for item in (*visible_objects, *mapped_objects, *assumed_objects)
+        )
+        draft.add_vocabulary(
+            vocabulary=CommandVocabulary(
+                location_identifiers=location_identifiers,
+                object_names=frozenset({option.words}),
+            )
+        )
+        return True
+
+
+@dataclass(frozen=True, kw_only=True)
+class HeldObjectMeaning(Meaning):
+    """
+    The part names the object the robot holds.
+    """
+
+    object_words: ObjectWordsSlot
+    """
+    The slot that names the object.
+    """
+
+    def bind(self, *, binder: CommandBinder, draft: CommandDraft) -> bool:
+        held_identifier = binder.state.held_object_identifier
+        if held_identifier is None:
+            return False
+        options = binder.object_words(
+            item=binder.engine.items_by_identifier[held_identifier],
+            words_slot=self.object_words,
+        )
+        if not options:
+            return False
+        draft.slot_values[self.object_words] = binder.random_number_generator.choice(
+            options
+        ).slot_text
+        draft.focus_object_identifiers = frozenset({held_identifier})
+        draft.add_vocabulary(
+            vocabulary=CommandVocabulary(object_names=frozenset({held_identifier}))
+        )
+        return True
+
+
+@dataclass(frozen=True, kw_only=True)
+class ContainerMeaning(Meaning):
+    """
+    The robot opens or closes a piece of furniture that opens.
+    """
+
+    location: LocationSlot
+    """
+    The slot that names the container.
+    """
+
+    is_open: bool
+    """
+    Whether the container has to stand open or closed.
+    """
+
+    def bind(self, *, binder: CommandBinder, draft: CommandDraft) -> bool:
+        if self.is_open and binder.state.held_object_identifier is not None:
+            return False
+        containers = frozenset(
+            location.identifier
+            for location in binder.spoken_locations
+            if location.is_openable
+        )
+        location = binder.choose_location(
+            reference=draft.reference_slot(slot=self.location),
+            excluded_identifiers=(
+                containers & binder.state.open_containers
+                if self.is_open
+                else containers - binder.state.open_containers
+            ),
+        )
+        if location is None:
+            return False
+        draft.stages[-1].append(
+            ContainerStateGoal(
+                container_identifier=location.identifier, is_open=self.is_open
+            )
+        )
+        draft.add_vocabulary(
+            vocabulary=CommandVocabulary(
+                location_identifiers=frozenset({location.identifier})
+            )
+        )
+        return True
+
+
+@dataclass(frozen=True, kw_only=True)
+class AnswerMeaning(Meaning):
+    """
+    The robot answers the question of a person.
+    """
+
+    listener: Addressee
+    """
+    Whose question the robot answers.
+    """
+
+    def bind(self, *, binder: CommandBinder, draft: CommandDraft) -> bool:
+        draft.stages[-1].append(
+            QuestionAnsweredGoal(
+                person_names=draft.addressee_names(addressee=self.listener)
+            )
+        )
+        return True
+
+
+@dataclass(frozen=True, kw_only=True)
+class RefusalMeaning(Meaning):
+    """
+    The part asks for something the robot cannot do, so it says so.
+    """
+
+    location: LocationSlot
+    """
+    The slot that names the furniture the request is about.
+    """
+
+    def bind(self, *, binder: CommandBinder, draft: CommandDraft) -> bool:
+        location = binder.choose_location(
+            reference=draft.reference_slot(slot=self.location),
+            excluded_identifiers=frozenset(),
+        )
+        if location is None:
+            return False
+        draft.refusal = SayToken.CANNOT_DO
+        draft.add_vocabulary(
+            vocabulary=CommandVocabulary(
+                location_identifiers=frozenset({location.identifier})
             )
         )
         return True
@@ -1454,6 +1779,17 @@ class CommandCatalog:
     The EGPSR families a command starts with, by name.
     """
 
+    household_templates: dict[str, CommandTemplate]
+    """
+    The household commands, by name, which the official generator does not know.
+    """
+
+    polite_requests: tuple[str, ...]
+    """
+    The patterns that turn a command into a polite request, with the command as
+    ``{command}``.
+    """
+
     @classmethod
     def from_json(cls, *, data: dict[str, Any]) -> CommandCatalog:
         """
@@ -1484,6 +1820,8 @@ class CommandCatalog:
                 for key, names in data[CommandResourceKey.FOLLOWUP_CHOICES].items()
             },
             egpsr_templates=read_templates(CommandResourceKey.EGPSR_TEMPLATES),
+            household_templates=read_templates(CommandResourceKey.HOUSEHOLD_TEMPLATES),
+            polite_requests=tuple(data[CommandResourceKey.POLITE_REQUESTS]),
         )
 
     @classmethod
@@ -1500,7 +1838,12 @@ class CommandCatalog:
         """
         Every template, follow-up and family, by name.
         """
-        return {**self.templates, **self.followups, **self.egpsr_templates}
+        return {
+            **self.templates,
+            **self.followups,
+            **self.egpsr_templates,
+            **self.household_templates,
+        }
 
     def complete_paths(
         self, *, template: CommandTemplate
@@ -1544,6 +1887,13 @@ class CommandCatalog:
         """
         return self.expand_paths(templates=self.egpsr_templates)
 
+    @cached_property
+    def household_paths(self) -> tuple[tuple[str, ...], ...]:
+        """
+        Every complete path of the household commands.
+        """
+        return self.expand_paths(templates=self.household_templates)
+
 
 # %% binding
 @dataclass(frozen=True, kw_only=True)
@@ -1565,6 +1915,28 @@ class BoundCommand:
     goal: CommandGoal
     """
     What the command asks for.
+    """
+
+    needs_world_query: bool
+    """
+    Whether the sentence names a place, an object or a person that a planner has to look
+    up.
+    """
+
+
+class Placeholder(StrEnum):
+    """
+    The start of the name of what a planner assumes from a sentence.
+    """
+
+    PERSON = "assumed person"
+    """
+    A person the sentence describes.
+    """
+
+    OBJECT = "assumed object"
+    """
+    An object the sentence names that the map does not show.
     """
 
 
@@ -1595,9 +1967,14 @@ class CommandBinder:
     Chooses words and entities.
     """
 
-    placeholder_name_prefix: str = "assumed person"
+    situation: Situation | None = None
     """
-    The start of the name of a person a planner assumes from a description.
+    How the map differs from the truth, or none on a clean map.
+    """
+
+    placeholder_numbers: Iterator[int] = field(default_factory=lambda: count(1))
+    """
+    The numbers of the names of what a planner assumes, which no two commands share.
     """
 
     @cached_property
@@ -1610,18 +1987,66 @@ class CommandBinder:
         )
 
     @cached_property
+    def belief_engine(self) -> ActionTransitionEngine:
+        """
+        Finds what the robot sees on the map.
+        """
+        return ActionTransitionEngine(
+            world_graph=self.world_graph, oracle=BeliefOracle()
+        )
+
+    @cached_property
+    def removed_object(self) -> ObjectNode | None:
+        """
+        An object of the type that the situation removed from the world, or none if it
+        removed no type.
+        """
+        if (
+            self.situation is None
+            or self.situation.kind is not SituationKind.UNFULFILLABLE_TARGET
+        ):
+            return None
+        return self.world_graph.objects_by_identifier[self.situation.changed_identifier]
+
+    @cached_property
     def spoken_locations(self) -> tuple[SpokenLocation, ...]:
         """
-        The rooms whose kind and the furniture whose type no other has, which a sentence
-        can name without being ambiguous.
+        The rooms whose kind no other has, and the furniture that a sentence can name
+        without being ambiguous, by its type or, if the house has several of that type,
+        by the room it stands in.
         """
         furniture = [
             place
             for place in self.world_graph.places
             if PlaceCapability.FLOOR not in place.capabilities
         ]
-        room_kinds = [room.kind for room in self.world_graph.rooms]
-        labels = [place.label for place in furniture]
+        kind_by_room = {room.identifier: room.kind for room in self.world_graph.rooms}
+        room_kind_counts = Counter(kind_by_room.values())
+        label_counts = Counter(place.label for place in furniture)
+        label_counts_in_rooms = Counter(
+            (place.room_identifier, place.label) for place in furniture
+        )
+        spoken_furniture = []
+        for place in furniture:
+            room_kind = kind_by_room[place.room_identifier]
+            if label_counts[place.label] == 1:
+                words = place.label
+            elif (
+                label_counts_in_rooms[(place.room_identifier, place.label)] == 1
+                and room_kind_counts[room_kind] == 1
+            ):
+                words = f"{place.label} in the {room_kind}"
+            else:
+                continue
+            spoken_furniture.append(
+                SpokenLocation(
+                    identifier=place.identifier,
+                    words=words,
+                    room_identifier=place.room_identifier,
+                    has_open_surface=place.has_open_surface,
+                    is_openable=PlaceCapability.OPENABLE in place.capabilities,
+                )
+            )
         return (
             *(
                 SpokenLocation(
@@ -1631,18 +2056,9 @@ class CommandBinder:
                     has_open_surface=False,
                 )
                 for room in self.world_graph.rooms
-                if room_kinds.count(room.kind) == 1
+                if room_kind_counts[room.kind] == 1
             ),
-            *(
-                SpokenLocation(
-                    identifier=place.identifier,
-                    words=place.label,
-                    room_identifier=place.room_identifier,
-                    has_open_surface=place.has_open_surface,
-                )
-                for place in furniture
-                if labels.count(place.label) == 1
-            ),
+            *spoken_furniture,
         )
 
     @cached_property
@@ -1680,9 +2096,166 @@ class CommandBinder:
             path=path,
             sentence=self.render_sentence(templates=templates, draft=draft),
             goal=draft.to_command_goal(),
+            needs_world_query=draft.needs_world_query,
         )
 
     # %% choosing
+    def next_placeholder_name(self, *, prefix: Placeholder) -> str:
+        """
+        :param prefix: What the placeholder stands for.
+        :return: A name that no other placeholder of this binder has.
+        """
+        return f"{prefix} {next(self.placeholder_numbers)}"
+
+    def can_move_objects(self, *, object_identifiers: frozenset[str]) -> bool:
+        """
+        :param object_identifiers: Objects the robot has to take.
+        :return: Whether its hand is empty, or holds exactly these.
+        """
+        held_identifier = self.state.held_object_identifier
+        return held_identifier is None or object_identifiers == {held_identifier}
+
+    def places_of(self, *, object_identifiers: frozenset[str]) -> frozenset[str]:
+        """
+        :param object_identifiers: Real and assumed objects.
+        :return: Where those that really are in the world lie.
+        """
+        return frozenset(
+            self.state.object_places[identifier].location_identifier
+            for identifier in object_identifiers
+            if identifier in self.state.object_places
+        )
+
+    def allowed_identifiers(self, *, goals: tuple[CommandGoal, ...]) -> frozenset[str]:
+        """
+        :param goals: The goals of the commands of an instruction.
+        :return: The identifiers a plan may name: the operator, the rooms and places,
+            the objects the map shows and the one in the hand, and the people the
+            commands name.
+        """
+        return frozenset(
+            {
+                PersonName.OPERATOR,
+                *(room.identifier for room in self.world_graph.rooms),
+                *(place.identifier for place in self.world_graph.places),
+                *(
+                    location.object_identifier
+                    for location in self.state.believed_object_locations
+                ),
+                *(
+                    identifier
+                    for identifier in (self.state.held_object_identifier,)
+                    if identifier is not None
+                ),
+                *(name for goal in goals for name in goal.vocabulary.person_names),
+            }
+        )
+
+    def assume_object(self, *, words: str, place_identifier: str) -> ObjectNode:
+        """
+        :param words: What the sentence calls the object.
+        :param place_identifier: The room or place the sentence puts it at.
+        :return: An object that only a planner believes in, at that place.
+        """
+        return ObjectNode(
+            identifier=self.next_placeholder_name(prefix=Placeholder.OBJECT),
+            label=words,
+            place_identifier=place_identifier,
+        )
+
+    def mapped_objects_in_sight(
+        self, *, mention: ObjectMention
+    ) -> tuple[HouseholdItemNode, ...]:
+        """
+        :param mention: Objects a sentence names at a location.
+        :return: The objects the map shows there for the same words.
+        """
+        return self.belief_engine.perceive_objects(
+            state=self.seen_from(
+                location_identifier=mention.search_location_identifier
+            ),
+            words=mention.words,
+        )
+
+    def named_objects(
+        self, *, words: str, places: dict[str, ObjectLocation]
+    ) -> tuple[ObjectNode, ...]:
+        """
+        :param words: Spoken words for objects.
+        :param places: Where objects are, as the truth or the map has it.
+        :return: The objects the words name that no closed container hides, in the order
+            of the world.
+        """
+        return tuple(
+            item
+            for item in self.world_graph.objects
+            if item.identifier in places
+            and words.casefold() in item.names
+            and self.state.is_reachable(location=places[item.identifier])
+        )
+
+    def choose_unlocated_words(
+        self, *, words_slot: ObjectWordsSlot
+    ) -> WordsOption | None:
+        """
+        :param words_slot: The slot that names the object.
+        :return: Words for an object the robot could see, or for one that the situation
+            removed from the world, or none if there is none.
+        """
+        items = (
+            self.named_objects(words=ObjectWord.OBJECT, places=self.state.object_places)
+            if self.removed_object is None
+            else (self.removed_object,)
+        )
+        options = [
+            option
+            for item in items
+            for option in self.object_words(item=item, words_slot=words_slot)
+        ]
+        return self.random_number_generator.choice(options) if options else None
+
+    def plausible_room_identifier(
+        self, *, visible_objects: tuple[ObjectNode, ...]
+    ) -> str | None:
+        """
+        :param visible_objects: Objects of one type that the map does not show.
+        :return: The room whose mapped objects share the most categories with them, the
+            first of such rooms in the world, provided one of the objects really is
+            there, or none.
+        """
+        categories = {
+            category for item in visible_objects for category in item.category_labels
+        }
+        neighbours = Counter(
+            self.world_graph.places_by_identifier[
+                location.location_identifier
+            ].room_identifier
+            for location in self.state.believed_object_locations
+            if location.location_identifier in self.world_graph.places_by_identifier
+            and categories.intersection(
+                self.world_graph.objects_by_identifier[
+                    location.object_identifier
+                ].category_labels
+            )
+        )
+        room_identifier = max(
+            (room.identifier for room in self.world_graph.rooms),
+            key=neighbours.__getitem__,
+            default=None,
+        )
+        visible_room_identifiers = {
+            self.world_graph.places_by_identifier[
+                self.state.object_places[item.identifier].location_identifier
+            ].room_identifier
+            for item in visible_objects
+        }
+        if (
+            neighbours[room_identifier] == 0
+            or room_identifier not in visible_room_identifiers
+        ):
+            return None
+        return room_identifier
+
     def seen_from(self, *, location_identifier: str) -> SymbolicState:
         """
         :param location_identifier: A room or place.
@@ -2020,3 +2593,565 @@ class CommandBinder:
         if slot in slot_values:
             return slot_values[slot]
         return self.words_of_slot(slot=slot)
+
+
+# %% styles
+class UtteranceStyle(StrEnum):
+    """
+    How an operator says an instruction.
+    """
+
+    OFFICIAL = "official"
+    """
+    The sentence as the official generator writes it.
+    """
+
+    POLITE = "polite"
+    """
+    The sentence as a request.
+    """
+
+    TRANSCRIBED = "transcribed"
+    """
+    The sentence as speech recognition writes it, in lower case and without
+    punctuation.
+    """
+
+    @classproperty
+    def punctuation_pattern(cls) -> re.Pattern[str]:
+        """
+        A character that speech recognition leaves out.
+        """
+        return re.compile(r"[^\w\s]")
+
+    def write(self, *, sentence: str, request_pattern: str) -> str:
+        """
+        :param sentence: The commands of an instruction as the official generator
+            writes them.
+        :param request_pattern: How a polite request wraps a command, with the command
+            as ``{command}``.
+        :return: What the operator says.
+        """
+        if self is UtteranceStyle.POLITE:
+            return request_pattern.format(command=sentence)
+        if self is UtteranceStyle.TRANSCRIBED:
+            return self.punctuation_pattern.sub("", sentence.casefold())
+        return sentence
+
+
+# %% balance
+ChoiceType = TypeVar("ChoiceType")
+
+
+@dataclass(kw_only=True)
+class ChoiceBalance(Generic[ChoiceType], SubClassSafeGeneric):
+    """
+    Keeps what a stream chooses close to the share it wants for each choice.
+    """
+
+    shares: dict[ChoiceType, float]
+    """
+    The share of all draws that each choice should get.
+    """
+
+    counts: Counter[ChoiceType] = field(default_factory=Counter)
+    """
+    How often each choice was recorded.
+    """
+
+    @classmethod
+    def from_equal_shares(
+        cls, *, choices: Iterable[ChoiceType]
+    ) -> ChoiceBalance[ChoiceType]:
+        """
+        :param choices: The choices of a draw.
+        :return: A balance that wants every choice equally often.
+        """
+        choice_list = list(choices)
+        return cls(shares={choice: 1 / len(choice_list) for choice in choice_list})
+
+    def rank_choices(self, *, random_number_generator: Random) -> list[ChoiceType]:
+        """
+        :param random_number_generator: Breaks ties.
+        :return: Every choice with a share, the one furthest below its share first.
+        """
+        choices = [choice for choice, share in self.shares.items() if share > 0]
+        random_number_generator.shuffle(choices)
+        return sorted(
+            choices, key=lambda choice: self.counts[choice] / self.shares[choice]
+        )
+
+    def choose_rarest(self, *, random_number_generator: Random) -> ChoiceType:
+        """
+        :param random_number_generator: Breaks ties.
+        :return: The choice furthest below its share.
+        """
+        return self.rank_choices(random_number_generator=random_number_generator)[0]
+
+    def record_choice(self, *, choice: ChoiceType) -> None:
+        """
+        :param choice: A choice that a kept draw made.
+        """
+        self.counts[choice] += 1
+
+
+# %% composition
+@dataclass(kw_only=True)
+class SyntheticGoalComposer:
+    """
+    Merges two commands into one whose plan orders them.
+    """
+
+    def compose(
+        self, *, first: BoundCommand, second: BoundCommand
+    ) -> BoundCommand | None:
+        """
+        :param first: A command.
+        :param second: Another command.
+        :return: The command that asks for both at once, whose path lists the paths of
+            both, or none if either has two stages.
+        """
+        if len(first.goal.stages) > 1 or len(second.goal.stages) > 1:
+            return None
+        return BoundCommand(
+            path=(*first.path, *second.path),
+            sentence=f"{first.sentence} and {second.sentence}",
+            goal=CommandGoal(
+                stages=((*first.goal.stages[0], *second.goal.stages[0]),),
+                assumed_objects=(
+                    *first.goal.assumed_objects,
+                    *second.goal.assumed_objects,
+                ),
+                assumed_people=(
+                    *first.goal.assumed_people,
+                    *second.goal.assumed_people,
+                ),
+                vocabulary=first.goal.vocabulary.union(other=second.goal.vocabulary),
+            ),
+            needs_world_query=first.needs_world_query or second.needs_world_query,
+        )
+
+
+# %% stream
+@dataclass(frozen=True, kw_only=True)
+class CommandRequirements:
+    """
+    What the next command of an instruction has to be like.
+    """
+
+    used_paths: frozenset[tuple[str, ...]]
+    """
+    The paths the instruction has used, which no command repeats.
+    """
+
+    is_single_stage: bool
+    """
+    Whether the command has to have one stage, so that it can be composed.
+    """
+
+    is_query_free: bool
+    """
+    Whether the command has to name no place, object or person that a planner looks up.
+    """
+
+    def accepts(self, *, command: BoundCommand) -> bool:
+        """
+        :param command: A bound command.
+        :return: Whether the command meets the requirements.
+        """
+        return (
+            command.path not in self.used_paths
+            and not (self.is_single_stage and len(command.goal.stages) > 1)
+            and not (self.is_query_free and command.needs_world_query)
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class DrawnInstruction:
+    """
+    An instruction an operator says in a world, with a plan that reaches its goal.
+    """
+
+    sentence: str
+    """
+    What the operator says.
+    """
+
+    goal: InstructionGoal
+    """
+    What the instruction asks for.
+    """
+
+    state: SymbolicState
+    """
+    The moment before the first step.
+    """
+
+    allowed_identifiers: frozenset[str]
+    """
+    The identifiers the plan may name, the operator included.
+    """
+
+    plan: InstructionPlan
+    """
+    The shortest plan, which the truth accepts.
+    """
+
+    situation_kind: SituationKind
+    """
+    How the map differs from the truth.
+    """
+
+    style: UtteranceStyle
+    """
+    How the operator says the instruction.
+    """
+
+    command_paths: tuple[tuple[str, ...], ...]
+    """
+    The path of every command, with a composed command counted by both of its paths.
+    """
+
+    composed_command_count: int
+    """
+    How many of the commands merge two commands.
+    """
+
+    needs_world_query: bool
+    """
+    Whether some command names a place, an object or a person that a planner looks up.
+    """
+
+
+@dataclass(kw_only=True)
+class InstructionDrawer:
+    """
+    Draws instructions, each in a world of its own choice of situation, commands and
+    style, so that every choice keeps close to its share.
+    """
+
+    catalog: CommandCatalog
+    """
+    The commands.
+    """
+
+    random_number_generator: Random
+    """
+    Chooses where everyone is and which commands the operator gives.
+    """
+
+    query_free_share: float = 0.10
+    """
+    The share of instructions that name nothing a planner has to look up. Such an
+    instruction has one command that merges nothing, since few commands need no query.
+    """
+
+    composed_share: float = 0.15
+    """
+    The share of commands that merge two commands.
+    """
+
+    composer: SyntheticGoalComposer = field(default_factory=SyntheticGoalComposer)
+    """
+    Merges two commands.
+    """
+
+    @cached_property
+    def situation_balance(self) -> ChoiceBalance[SituationKind]:
+        """
+        How often each situation was drawn.
+        """
+        return ChoiceBalance.from_equal_shares(choices=list(SituationKind))
+
+    @cached_property
+    def query_free_balance(self) -> ChoiceBalance[bool]:
+        """
+        How often an instruction named nothing a planner has to look up.
+        """
+        return ChoiceBalance(
+            shares={True: self.query_free_share, False: 1 - self.query_free_share}
+        )
+
+    @cached_property
+    def composition_balance(self) -> ChoiceBalance[bool]:
+        """
+        How often a command merged two commands.
+        """
+        return ChoiceBalance(
+            shares={True: self.composed_share, False: 1 - self.composed_share}
+        )
+
+    @cached_property
+    def command_count_balance(self) -> ChoiceBalance[int]:
+        """
+        How often each number of commands was drawn.
+        """
+        return ChoiceBalance.from_equal_shares(
+            choices=range(1, InstructionGoal.maximum_command_count + 1)
+        )
+
+    @cached_property
+    def style_balance(self) -> ChoiceBalance[UtteranceStyle]:
+        """
+        How often each style was drawn.
+        """
+        return ChoiceBalance.from_equal_shares(choices=list(UtteranceStyle))
+
+    @cached_property
+    def path_balance(self) -> ChoiceBalance[tuple[str, ...]]:
+        """
+        How often each path of the GPSR and household commands was drawn.
+        """
+        return ChoiceBalance.from_equal_shares(
+            choices=self.catalog.gpsr_paths + self.catalog.household_paths
+        )
+
+    def stream(self, *, world_graph: WorldGraph) -> Iterator[DrawnInstruction]:
+        """
+        :param world_graph: The world the instructions are about.
+        :return: Instructions drawn one after the other, without end.
+        """
+        while True:
+            drawn_instruction = self.draw(world_graph=world_graph)
+            if drawn_instruction is not None:
+                yield drawn_instruction
+
+    def draw(self, *, world_graph: WorldGraph) -> DrawnInstruction | None:
+        """
+        :param world_graph: The world the instruction is about.
+        :return: An instruction whose plan reaches its goal on the truth, which counts
+            for the balances, or none if the choices bind no such instruction.
+        """
+        situation = self.draw_situation(world_graph=world_graph)
+        binder = CommandBinder(
+            catalog=self.catalog,
+            world_graph=world_graph,
+            state=situation.state,
+            random_number_generator=self.random_number_generator,
+            situation=situation,
+        )
+        style = self.style_balance.choose_rarest(
+            random_number_generator=self.random_number_generator
+        )
+        is_query_free = self.query_free_balance.choose_rarest(
+            random_number_generator=self.random_number_generator
+        )
+        compositions = (
+            (False,)
+            if is_query_free
+            else self.choose_compositions(
+                command_count=self.command_count_balance.choose_rarest(
+                    random_number_generator=self.random_number_generator
+                )
+            )
+        )
+        command_groups = self.bind_command_groups(
+            binder=binder, compositions=compositions, is_query_free=is_query_free
+        )
+        if command_groups is None:
+            return None
+        commands = [
+            group[0]
+            if len(group) == 1
+            else self.composer.compose(first=group[0], second=group[1])
+            for group in command_groups
+        ]
+        if None in commands:
+            return None
+        goal = InstructionGoal(commands=tuple(command.goal for command in commands))
+        allowed_identifiers = binder.allowed_identifiers(goals=goal.commands)
+        plan = self.find_accepted_plan(
+            world_graph=world_graph,
+            goal=goal,
+            state=situation.state,
+            allowed_identifiers=allowed_identifiers,
+        )
+        if plan is None:
+            return None
+        paths = tuple(command.path for group in command_groups for command in group)
+        self.situation_balance.record_choice(choice=situation.kind)
+        self.command_count_balance.record_choice(choice=len(compositions))
+        self.style_balance.record_choice(choice=style)
+        self.query_free_balance.record_choice(choice=is_query_free)
+        for group in command_groups:
+            self.composition_balance.record_choice(choice=len(group) > 1)
+        for path in paths:
+            self.path_balance.record_choice(choice=path)
+        return DrawnInstruction(
+            sentence=style.write(
+                sentence=", then ".join(command.sentence for command in commands),
+                request_pattern=self.random_number_generator.choice(
+                    self.catalog.polite_requests
+                ),
+            ),
+            goal=goal,
+            state=situation.state,
+            allowed_identifiers=allowed_identifiers,
+            plan=plan,
+            situation_kind=situation.kind,
+            style=style,
+            command_paths=paths,
+            composed_command_count=sum(len(group) == 2 for group in command_groups),
+            needs_world_query=any(command.needs_world_query for command in commands),
+        )
+
+    @staticmethod
+    def find_accepted_plan(
+        *,
+        world_graph: WorldGraph,
+        goal: InstructionGoal,
+        state: SymbolicState,
+        allowed_identifiers: frozenset[str],
+    ) -> InstructionPlan | None:
+        """
+        :param world_graph: The world of the instruction.
+        :param goal: What the instruction asks for.
+        :param state: The moment before the first step.
+        :param allowed_identifiers: The identifiers the plan may name.
+        :return: The shortest plan under the map if the truth accepts it, or none.
+        """
+        plan = AStarPlanner(world_graph=world_graph).plan_instruction(
+            goal=goal, state=state, allowed_identifiers=allowed_identifiers
+        )
+        if plan is None:
+            return None
+        report = PlanVerifier(world_graph=world_graph).verify_plan(
+            plan_text=plan.to_python_text(),
+            goal=goal,
+            state=state,
+            allowed_identifiers=allowed_identifiers,
+        )
+        if isinstance(report, CompletedPlan) and report.is_goal_reached:
+            return plan
+        return None
+
+    def draw_situation(self, *, world_graph: WorldGraph) -> Situation:
+        """
+        :param world_graph: The world of the instruction.
+        :return: The first moment of an episode, with the robot, the operator and the
+            guests somewhere, in the rarest situation that the world allows.
+        """
+        locations = [
+            *(room.identifier for room in world_graph.rooms),
+            *(
+                place.identifier
+                for place in world_graph.places
+                if PlaceCapability.FLOOR not in place.capabilities
+            ),
+        ]
+        clean_state = GuestSpawner(world_graph=world_graph).spawn_guests(
+            state=SymbolicState.from_world_graph(
+                world_graph=world_graph,
+                robot_location=self.random_number_generator.choice(locations),
+                operator_location=self.random_number_generator.choice(locations),
+            ),
+            random_number_generator=self.random_number_generator,
+        )
+        perturber = SituationPerturber(world_graph=world_graph)
+        situations = (
+            perturber.perturb_state(
+                state=clean_state,
+                kind=kind,
+                random_number_generator=self.random_number_generator,
+            )
+            for kind in self.situation_balance.rank_choices(
+                random_number_generator=self.random_number_generator
+            )
+        )
+        return next(situation for situation in situations if situation is not None)
+
+    def choose_compositions(self, *, command_count: int) -> tuple[bool, ...]:
+        """
+        :param command_count: How many commands the instruction has.
+        :return: Whether each command merges two commands, each chosen as if the ones
+            before it were already kept.
+        """
+        planned = replace(
+            self.composition_balance,
+            counts=Counter(self.composition_balance.counts),
+        )
+        compositions = []
+        for _ in range(command_count):
+            is_composed = planned.choose_rarest(
+                random_number_generator=self.random_number_generator
+            )
+            planned.record_choice(choice=is_composed)
+            compositions.append(is_composed)
+        return tuple(compositions)
+
+    def bind_command_groups(
+        self,
+        *,
+        binder: CommandBinder,
+        compositions: tuple[bool, ...],
+        is_query_free: bool,
+    ) -> tuple[tuple[BoundCommand, ...], ...] | None:
+        """
+        :param binder: Binds the commands of the instruction.
+        :param compositions: Whether each command merges two commands.
+        :param is_query_free: Whether the commands may name nothing a planner looks up.
+        :return: For each command the one or two commands it is made of, or none if some
+            command has no path that binds.
+        """
+        groups: list[tuple[BoundCommand, ...]] = []
+        for is_composed in compositions:
+            group = self.bind_command_group(
+                binder=binder,
+                is_composed=is_composed,
+                used_paths=frozenset(
+                    command.path for earlier in groups for command in earlier
+                ),
+                is_query_free=is_query_free,
+            )
+            if group is None:
+                return None
+            groups.append(group)
+        return tuple(groups)
+
+    def bind_command_group(
+        self,
+        *,
+        binder: CommandBinder,
+        is_composed: bool,
+        used_paths: frozenset[tuple[str, ...]],
+        is_query_free: bool,
+    ) -> tuple[BoundCommand, ...] | None:
+        """
+        :param binder: Binds the commands of the instruction.
+        :param is_composed: Whether the command merges two commands.
+        :param used_paths: The paths the instruction has used.
+        :param is_query_free: Whether the command may name nothing a planner looks up.
+        :return: The command, or the two single-stage commands that are composed into
+            one, or none if some path is missing that binds.
+        """
+        group: list[BoundCommand] = []
+        while len(group) < (2 if is_composed else 1):
+            command = self.bind_next_command(
+                binder=binder,
+                requirements=CommandRequirements(
+                    used_paths=used_paths | {earlier.path for earlier in group},
+                    is_single_stage=is_composed,
+                    is_query_free=is_query_free,
+                ),
+            )
+            if command is None:
+                return None
+            group.append(command)
+        return tuple(group)
+
+    def bind_next_command(
+        self, *, binder: CommandBinder, requirements: CommandRequirements
+    ) -> BoundCommand | None:
+        """
+        :param binder: Binds the commands of the instruction.
+        :param requirements: What the command has to be like.
+        :return: The command of the rarest path that binds under the requirements, or
+            none if there is none.
+        """
+        for path in self.path_balance.rank_choices(
+            random_number_generator=self.random_number_generator
+        ):
+            command = binder.bind_command(path=path)
+            if command is not None and requirements.accepts(command=command):
+                return command
+        return None
