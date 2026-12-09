@@ -6,11 +6,16 @@ earns.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from functools import cached_property
 from heapq import heappop, heappush
 
+from krrood.adapters.json_serializer import (
+    DataclassJSONSerializer,
+    SubclassJSONSerializer,
+)
 from krrood.patterns.classproperty import classproperty
+from typing_extensions import Any, Self
 
 from cramspeech.plan_dataset.domain import (
     ActionTransitionEngine,
@@ -49,6 +54,39 @@ from cramspeech.plan_dataset.plan_language import (
     SayToken,
 )
 from cramspeech.plan_dataset.world import ObjectNode, WorldGraph
+
+
+# %% serialization
+class NestedTupleJSONSerializer(SubclassJSONSerializer):
+    """
+    Writes every field of a frozen dataclass to JSON and reads back the tuples inside
+    its tuple fields, which JSON keeps as lists.
+    """
+
+    def to_json(self, **kwargs: Any) -> dict[str, Any]:
+        """
+        Differs from :meth:`SubclassJSONSerializer.to_json` in writing every field.
+        """
+        return DataclassJSONSerializer.to_json(instance=self, **kwargs)
+
+    @classmethod
+    def _from_json(cls, *, data: dict[str, Any], **kwargs: Any) -> Self:
+        """
+        :param data: The fields as :meth:`to_json` writes them.
+        :return: The instance, with tuples inside its tuple fields.
+        """
+        instance = DataclassJSONSerializer.from_json(data=data, clazz=cls, **kwargs)
+        field_names = {dataclass_field.name for dataclass_field in fields(instance)}
+        return replace(
+            instance,
+            **{
+                name: tuple(
+                    tuple(item) if isinstance(item, list) else item for item in value
+                )
+                for name, value in vars(instance).items()
+                if name in field_names and isinstance(value, tuple)
+            },
+        )
 
 
 # %% goals
@@ -433,7 +471,7 @@ class CommandVocabulary:
 
 
 @dataclass(frozen=True, kw_only=True)
-class CommandGoal:
+class CommandGoal(NestedTupleJSONSerializer):
     """
     What one command asks for, in one or two stages that have to be reached in order.
 

@@ -146,3 +146,32 @@ class GoalSizeOutOfRange(DataclassException):
 
     def suggest_correction(self) -> str:
         return "Split the goal or drop parts until it fits."
+
+
+# %% datasets
+@dataclass(kw_only=True)
+class TooFewWorlds(DataclassException):
+    """
+    Raised when the worlds of a split run out before it has all its episodes.
+    """
+
+    split_name: str
+    """
+    The split that is short of episodes.
+    """
+
+    episode_count: int
+    """
+    How many episodes the split asks for.
+    """
+
+    generated_count: int
+    """
+    How many episodes its worlds gave.
+    """
+
+    def error_message(self) -> str:
+        return f"The worlds of the split {self.split_name} gave {self.generated_count} of {self.episode_count} episodes."
+
+    def suggest_correction(self) -> str:
+        return "Give the split more worlds or ask for fewer episodes."

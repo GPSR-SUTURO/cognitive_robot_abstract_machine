@@ -66,6 +66,7 @@ from cramspeech.plan_dataset.planning import (
     FeatureFoundOutGoal,
     GoalAtom,
     InstructionGoal,
+    NestedTupleJSONSerializer,
     ObjectDeliveredGoal,
     ObjectPlacedGoal,
     PersonEscortedGoal,
@@ -2767,7 +2768,7 @@ class CommandRequirements:
 
 
 @dataclass(frozen=True, kw_only=True)
-class DrawnInstruction:
+class DrawnInstruction(NestedTupleJSONSerializer):
     """
     An instruction an operator says in a world, with a plan that reaches its goal.
     """
@@ -2854,6 +2855,12 @@ class InstructionDrawer:
     composer: SyntheticGoalComposer = field(default_factory=SyntheticGoalComposer)
     """
     Merges two commands.
+    """
+
+    maximum_expanded_states: int = 20000
+    """
+    How many nodes the search for the plan of one command expands before the draw is
+    given up.
     """
 
     @cached_property
@@ -2995,8 +3002,8 @@ class InstructionDrawer:
             needs_world_query=any(command.needs_world_query for command in commands),
         )
 
-    @staticmethod
     def find_accepted_plan(
+        self,
         *,
         world_graph: WorldGraph,
         goal: InstructionGoal,
@@ -3010,7 +3017,10 @@ class InstructionDrawer:
         :param allowed_identifiers: The identifiers the plan may name.
         :return: The shortest plan under the map if the truth accepts it, or none.
         """
-        plan = AStarPlanner(world_graph=world_graph).plan_instruction(
+        plan = AStarPlanner(
+            world_graph=world_graph,
+            maximum_expanded_states=self.maximum_expanded_states,
+        ).plan_instruction(
             goal=goal, state=state, allowed_identifiers=allowed_identifiers
         )
         if plan is None:

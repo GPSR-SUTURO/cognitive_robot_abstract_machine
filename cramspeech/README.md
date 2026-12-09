@@ -66,6 +66,24 @@ for plan in instruction_plans.plans:            # one plan per task of the instr
   allows: the plan format it was trained on, with any words for objects, locations and people.
 - The model is loaded on the first instruction and then kept.
 
+## Training data
+
+`gpsr-export-dataset` draws GPSR instructions in ProcTHOR houses and on the CRAM maps
+`KitchenEnvironment` and `ApartmentEnvironment`, plans each with A*, and writes one episode per
+line: the world, the instruction with its goal and plan, and the conversation of a planner that
+looks up every location before it names it.
+
+```bash
+gpsr-export-dataset --archive-directory data/procthor_houses/_archives \
+    --output-directory data/gpsr_planner_dataset --seed 0 --train-episodes 1500
+```
+
+- It writes `train`, `validation`, `test` and `out_of_distribution` (the two CRAM maps), each as
+  `<split>.jsonl`, and the frozen `benchmark.jsonl`: 170 episodes in validation houses of its own
+  and 30 on the CRAM maps. `manifest.json` holds the SHA-256 digest of every file.
+- No house and no instruction is in two splits. The same seed writes the same bytes.
+- It needs the extra `dataset`. Reading the files back with `TaskBundle.read_json_lines` does not.
+
 ## Setup
 
 - `cramspeech` is not part of a plain `uv sync`. Install it from the repository root with

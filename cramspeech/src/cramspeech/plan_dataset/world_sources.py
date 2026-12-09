@@ -6,13 +6,17 @@ This is the only module of the plan dataset that needs the semantic digital twin
 
 from __future__ import annotations
 
+import argparse
 import gzip
 import json
+import logging
+import sys
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from functools import cached_property
 from hashlib import sha256
+from itertools import islice
 from pathlib import Path
 from random import Random
 
@@ -54,6 +58,10 @@ from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     TumbleDryer,
 )
 from semantic_digital_twin.spatial_computations.raytracer import RayTracer
+from semantic_digital_twin.predefined_maps.apartment_environment import (
+    ApartmentEnvironment,
+)
+from semantic_digital_twin.predefined_maps.kitchen_environment import KitchenEnvironment
 from semantic_digital_twin.world import World
 from semantic_digital_twin.world_description.geometry import VolumetricBoundingBox
 from semantic_digital_twin.world_description.world_entity import (
@@ -61,8 +69,16 @@ from semantic_digital_twin.world_description.world_entity import (
     KinematicStructureEntity,
     SemanticAnnotation,
 )
+from semantic_digital_twin.world_source import WorldSource
 from typing_extensions import Any, Iterator, Self
 
+from cramspeech.plan_dataset.commands import CommandCatalog
+from cramspeech.plan_dataset.dataset import (
+    DatasetExporter,
+    DatasetSplit,
+    EpisodeGenerator,
+    SplitSource,
+)
 from cramspeech.plan_dataset.exceptions import UnknownRoomKind
 from cramspeech.plan_dataset.world import (
     HouseholdItemNode,
@@ -1136,3 +1152,260 @@ class ObjectSpawner:
             world_identifier=world_graph.world_identifier,
             source_digest=WorldGraphReader.compute_digest(builder=builder),
         )
+
+
+# %% export
+class ProcthorArchiveName(StrEnum):
+    """
+    The file names of the ProcTHOR archives, one per split of the houses.
+    """
+
+    TRAIN = "train.jsonl.gz"
+    """
+    The houses to train in.
+    """
+
+    VALIDATION = "val.jsonl.gz"
+    """
+    The houses to validate and to decide between variants in.
+    """
+
+    TEST = "test.jsonl.gz"
+    """
+    The houses to test in.
+    """
+
+
+class ExportOption(StrEnum):
+    """
+    The options of ``gpsr-export-dataset``.
+    """
+
+    ARCHIVE_DIRECTORY = "--archive-directory"
+    """
+    Sets :attr:`DatasetExportCommandLine.archive_directory`.
+    """
+
+    OUTPUT_DIRECTORY = "--output-directory"
+    """
+    Sets :attr:`DatasetExportCommandLine.output_directory`.
+    """
+
+    SEED = "--seed"
+    """
+    Sets :attr:`DatasetExportCommandLine.seed`.
+    """
+
+    TRAIN_EPISODES = "--train-episodes"
+    """
+    Sets :attr:`DatasetExportCommandLine.train_episode_count`.
+    """
+
+
+@dataclass(kw_only=True)
+class DatasetExportCommandLine:
+    """
+    The settings of an export of the dataset started from the command line.
+    """
+
+    archive_directory: Path = Path("data/procthor_houses/_archives")
+    """
+    The folder with the ProcTHOR archives.
+    """
+
+    output_directory: Path = Path("data/gpsr_planner_dataset")
+    """
+    The folder the files of the dataset go into.
+    """
+
+    seed: int = 0
+    """
+    Makes the dataset the same on every run.
+    """
+
+    train_episode_count: int = 1500
+    """
+    How many episodes the training split gets.
+    """
+
+    validation_episode_count: int = 200
+    """
+    How many episodes the validation split gets.
+    """
+
+    test_episode_count: int = 200
+    """
+    How many episodes the test split gets.
+    """
+
+    out_of_distribution_episode_count: int = 100
+    """
+    How many episodes the predefined CRAM maps give for testing.
+    """
+
+    benchmark_house_episode_count: int = 170
+    """
+    How many episodes of the benchmark are in validation houses of its own.
+    """
+
+    benchmark_map_episode_count: int = 30
+    """
+    How many episodes of the benchmark are on the predefined CRAM maps, with other
+    instructions than the out-of-distribution split.
+    """
+
+    first_benchmark_house: int = 500
+    """
+    The number of the first house of the validation archive that the benchmark draws
+    in. The validation split draws in the houses before it.
+    """
+
+    predefined_maps: tuple[type[WorldSource], ...] = (
+        KitchenEnvironment,
+        ApartmentEnvironment,
+    )
+    """
+    The CRAM maps that no training house resembles.
+    """
+
+    @classmethod
+    def run(cls) -> None:
+        """
+        Read the settings from the command line and write the dataset.
+        """
+        logging.basicConfig(level=logging.INFO)
+        settings = cls.from_arguments(arguments=sys.argv[1:])
+        manifest = DatasetExporter(
+            output_directory=settings.output_directory,
+            generator=EpisodeGenerator(
+                catalog=CommandCatalog.from_resource(), seed=settings.seed
+            ),
+        ).export(split_sources=settings.split_sources())
+        logging.getLogger(__name__).info(
+            "Wrote %s into %s.", manifest.episode_counts, settings.output_directory
+        )
+
+    @classmethod
+    def from_arguments(cls, *, arguments: list[str]) -> Self:
+        """
+        :param arguments: The command line after the program name.
+        :return: The settings the options set, the defaults for the others.
+        """
+        defaults = cls()
+        parser = argparse.ArgumentParser(
+            description="Write the splits of the GPSR planner dataset and its "
+            "benchmark."
+        )
+        parser.add_argument(
+            ExportOption.ARCHIVE_DIRECTORY,
+            type=Path,
+            default=defaults.archive_directory,
+            help=f"folder of the ProcTHOR archives (default: {defaults.archive_directory})",
+        )
+        parser.add_argument(
+            ExportOption.OUTPUT_DIRECTORY,
+            type=Path,
+            default=defaults.output_directory,
+            help=f"folder of the dataset (default: {defaults.output_directory})",
+        )
+        parser.add_argument(
+            ExportOption.SEED,
+            type=int,
+            default=defaults.seed,
+            help=f"seed of the episodes (default: {defaults.seed})",
+        )
+        parser.add_argument(
+            ExportOption.TRAIN_EPISODES,
+            type=int,
+            default=defaults.train_episode_count,
+            help=f"episodes of the training split (default: {defaults.train_episode_count})",
+        )
+        options = parser.parse_args(arguments)
+        return cls(
+            archive_directory=options.archive_directory,
+            output_directory=options.output_directory,
+            seed=options.seed,
+            train_episode_count=options.train_episodes,
+        )
+
+    def split_sources(self) -> list[SplitSource]:
+        """
+        :return: The worlds of every split and of the benchmark, in the order they are
+            drawn.
+        """
+        return [
+            SplitSource(
+                split=DatasetSplit.TRAIN,
+                world_graphs=self.read_houses(archive_name=ProcthorArchiveName.TRAIN),
+                episode_count=self.train_episode_count,
+            ),
+            SplitSource(
+                split=DatasetSplit.VALIDATION,
+                world_graphs=islice(
+                    self.read_houses(archive_name=ProcthorArchiveName.VALIDATION),
+                    self.first_benchmark_house,
+                ),
+                episode_count=self.validation_episode_count,
+            ),
+            SplitSource(
+                split=DatasetSplit.TEST,
+                world_graphs=self.read_houses(archive_name=ProcthorArchiveName.TEST),
+                episode_count=self.test_episode_count,
+            ),
+            SplitSource(
+                split=DatasetSplit.OUT_OF_DISTRIBUTION,
+                world_graphs=self.furnish_maps(
+                    random_number_generator=Random(
+                        f"{self.seed}:{DatasetSplit.OUT_OF_DISTRIBUTION}"
+                    )
+                ),
+                episode_count=self.out_of_distribution_episode_count,
+            ),
+            SplitSource(
+                split=DatasetSplit.BENCHMARK,
+                world_graphs=islice(
+                    self.read_houses(archive_name=ProcthorArchiveName.VALIDATION),
+                    self.first_benchmark_house,
+                    None,
+                ),
+                episode_count=self.benchmark_house_episode_count,
+            ),
+            SplitSource(
+                split=DatasetSplit.BENCHMARK,
+                world_graphs=self.furnish_maps(
+                    random_number_generator=Random(
+                        f"{self.seed}:{DatasetSplit.BENCHMARK}"
+                    )
+                ),
+                episode_count=self.benchmark_map_episode_count,
+            ),
+        ]
+
+    def read_houses(self, *, archive_name: ProcthorArchiveName) -> Iterator[WorldGraph]:
+        """
+        :param archive_name: The archive of a split of the houses.
+        :return: Its houses, in order.
+        """
+        return ProcthorWorldGraphSource(
+            archive_path=self.archive_directory / archive_name
+        ).read_world_graphs()
+
+    def furnish_maps(self, *, random_number_generator: Random) -> Iterator[WorldGraph]:
+        """
+        :param random_number_generator: Chooses the objects of each map.
+        :return: The predefined maps in turn, each time with other objects, without
+            end.
+        """
+        maps = [
+            WorldGraphReader(world=world_source().create_world()).read_world_graph(
+                world_identifier=to_snake_case(world_source.__name__)
+            )
+            for world_source in self.predefined_maps
+        ]
+        spawner = ObjectSpawner()
+        while True:
+            for world_graph in maps:
+                yield spawner.spawn_objects(
+                    world_graph=world_graph,
+                    random_number_generator=random_number_generator,
+                )

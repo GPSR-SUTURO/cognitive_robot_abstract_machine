@@ -33,6 +33,7 @@ dataset = [
 
 [project.scripts]
 nlp-listen = "cramspeech.speech_node:ListenCommandLine.run"
+gpsr-export-dataset = "cramspeech.plan_dataset.world_sources:DatasetExportCommandLine.run"
 
 [tool.setuptools.packages.find]
 where = ["src"]

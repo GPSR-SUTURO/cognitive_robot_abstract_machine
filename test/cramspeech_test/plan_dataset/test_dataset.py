@@ -1,17 +1,28 @@
 """
 Planning conversations: assistant turns written as text and read back, whole
-conversations in the chat format of Qwen, and the conversations of an oracle.
+conversations in the chat format of Qwen, the conversations of an oracle, and the export
+of episodes into splits.
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
-from cramspeech.plan_dataset.commands import DrawnInstruction, UtteranceStyle
+from cramspeech.plan_dataset.commands import (
+    CommandCatalog,
+    DrawnInstruction,
+    UtteranceStyle,
+)
 from cramspeech.plan_dataset.dataset import (
     AssistantTurn,
+    DatasetExporter,
+    DatasetFileName,
+    DatasetManifest,
+    DatasetSplit,
+    EpisodeGenerator,
     MultiTurnChatFormatter,
     OracleTrajectoryBuilder,
     PlanningConversation,
@@ -19,11 +30,14 @@ from cramspeech.plan_dataset.dataset import (
     QueryExchange,
     QueryTurn,
     ReasoningFormat,
+    SplitSource,
+    TaskBundle,
 )
 from cramspeech.plan_dataset.domain import SituationKind, SymbolicState
 from cramspeech.plan_dataset.exceptions import (
     MalformedPlanStatement,
     MalformedToolCall,
+    TooFewWorlds,
 )
 from cramspeech.plan_dataset.plan_language import InstructionPlan
 from cramspeech.plan_dataset.planning import CommandGoal, InstructionGoal, RobotAtGoal
@@ -181,11 +195,13 @@ def test_conversation_is_written_as_the_chat_template_of_qwen_writes_it(
     query_turn: QueryTurn, plan_turn: PlanTurn
 ) -> None:
     """
-    The answers to the calls of one turn share one user message, and the reasoning
-    stands in front of the calls and the plan.
+    The first user message names where the robot stands, the answers to the calls of one
+    turn share one user message, and the reasoning stands in front of the calls and the
+    plan.
     """
     conversation = PlanningConversation(
         instruction="Open the fridge.",
+        robot_location="kitchen_1",
         exchanges=(
             QueryExchange(
                 turn=replace(query_turn, reasoning="Where is it?"),
@@ -200,7 +216,7 @@ def test_conversation_is_written_as_the_chat_template_of_qwen_writes_it(
 
     assert formatter.render_conversation(conversation=conversation) == (
         "<|im_start|>system\nPlan.<|im_end|>\n"
-        "<|im_start|>user\nOpen the fridge.<|im_end|>\n"
+        "<|im_start|>user\nRobot location: kitchen_1\nOpen the fridge.<|im_end|>\n"
         "<|im_start|>assistant\n<think>\nWhere is it?\n</think>\n"
         f"{query_turn.render_text()}<|im_end|>\n"
         "<|im_start|>user\n"
@@ -216,7 +232,7 @@ def test_oracle_asks_for_each_location_before_the_plan_names_it(
 ) -> None:
     """
     The oracle asks for the object the plan looks for where it does, for furniture by
-    its type, and not again for a room an answer already named.
+    its type, and not for a room an answer already named or the robot stands in.
     """
     plan = InstructionPlan.from_python_text(
         text='navigate(location="side_table_1")\nfind(object="apple")\n'
@@ -249,6 +265,7 @@ def test_oracle_asks_for_each_location_before_the_plan_names_it(
         drawn_instruction=drawn_instruction
     ) == PlanningConversation(
         instruction=drawn_instruction.sentence,
+        robot_location=start_state.robot_location,
         exchanges=tuple(
             QueryExchange(
                 turn=QueryTurn(queries=(query,)),
@@ -258,3 +275,169 @@ def test_oracle_asks_for_each_location_before_the_plan_names_it(
         ),
         plan_turn=PlanTurn(plan=plan),
     )
+
+
+# %% export
+def copy_world(*, world_graph: WorldGraph, number: int) -> WorldGraph:
+    """
+    :param world_graph: A world.
+    :param number: Tells the copy apart from the others.
+    :return: The world under a name and a digest of its own.
+    """
+    return replace(
+        world_graph,
+        world_identifier=f"{world_graph.world_identifier}_{number}",
+        source_digest=str(number),
+    )
+
+
+def export_dataset(
+    *,
+    catalog: CommandCatalog,
+    world_graph: WorldGraph,
+    output_directory: Path,
+) -> DatasetManifest:
+    """
+    :param catalog: The commands.
+    :param world_graph: The world every split draws in, under names of its own.
+    :param output_directory: The folder of the dataset.
+    :return: The manifest of a dataset whose validation split is also given the first
+        world of the training split.
+    """
+    training_worlds = [
+        copy_world(world_graph=world_graph, number=number) for number in range(4)
+    ]
+    validation_worlds = [
+        training_worlds[0],
+        *(copy_world(world_graph=world_graph, number=number) for number in range(4, 8)),
+    ]
+    return DatasetExporter(
+        output_directory=output_directory,
+        generator=EpisodeGenerator(catalog=catalog, seed=0),
+    ).export(
+        split_sources=[
+            SplitSource(
+                split=DatasetSplit.TRAIN, world_graphs=training_worlds, episode_count=6
+            ),
+            SplitSource(
+                split=DatasetSplit.VALIDATION,
+                world_graphs=validation_worlds,
+                episode_count=4,
+            ),
+        ]
+    )
+
+
+def read_split(*, output_directory: Path, split: DatasetSplit) -> list[TaskBundle]:
+    """
+    :param output_directory: The folder of a dataset.
+    :param split: A split of it.
+    :return: The episodes of the split.
+    """
+    return TaskBundle.read_json_lines(
+        path=output_directory / f"{split}{DatasetFileName.EPISODE_SUFFIX}"
+    )
+
+
+def test_same_seed_gives_the_same_bytes(
+    catalog: CommandCatalog, command_world: WorldGraph, tmp_path: Path
+) -> None:
+    """
+    Two exports with the same seed and worlds write the same files.
+    """
+    for name in ("first", "second"):
+        export_dataset(
+            catalog=catalog, world_graph=command_world, output_directory=tmp_path / name
+        )
+
+    for file in (tmp_path / "first").iterdir():
+        assert file.read_bytes() == (tmp_path / "second" / file.name).read_bytes()
+
+
+def test_no_world_and_no_instruction_crosses_a_split(
+    catalog: CommandCatalog, command_world: WorldGraph, tmp_path: Path
+) -> None:
+    """
+    A world the training split drew in is passed over by the validation split, and no
+    sentence is in both splits.
+    """
+    manifest = export_dataset(
+        catalog=catalog, world_graph=command_world, output_directory=tmp_path
+    )
+    splits = {
+        split: read_split(output_directory=tmp_path, split=split)
+        for split in manifest.episode_counts
+    }
+
+    assert {split: len(episodes) for split, episodes in splits.items()} == {
+        DatasetSplit.TRAIN: 6,
+        DatasetSplit.VALIDATION: 4,
+    }
+    training, validation = splits[DatasetSplit.TRAIN], splits[DatasetSplit.VALIDATION]
+    assert not {episode.world_graph.source_digest for episode in training} & {
+        episode.world_graph.source_digest for episode in validation
+    }
+    assert not {
+        episode.drawn_instruction.sentence.casefold() for episode in training
+    } & {episode.drawn_instruction.sentence.casefold() for episode in validation}
+
+
+def test_instruction_of_another_split_is_drawn_again(
+    catalog: CommandCatalog, command_world: WorldGraph
+) -> None:
+    """
+    A split that draws an instruction another split already holds passes it over and
+    draws another one.
+    """
+    worlds = [
+        copy_world(world_graph=command_world, number=number) for number in range(3)
+    ]
+    first = EpisodeGenerator(catalog=catalog, seed=0).generate_split(
+        split=DatasetSplit.TRAIN, world_graphs=worlds, episode_count=4
+    )
+    sentences = {episode.drawn_instruction.sentence.casefold() for episode in first}
+    repeated = EpisodeGenerator(
+        catalog=catalog,
+        seed=0,
+        split_by_instruction=dict.fromkeys(sentences, DatasetSplit.VALIDATION),
+    ).generate_split(split=DatasetSplit.TRAIN, world_graphs=worlds, episode_count=4)
+
+    assert not sentences & {
+        episode.drawn_instruction.sentence.casefold() for episode in repeated
+    }
+
+
+def test_episodes_read_back_to_themselves(
+    catalog: CommandCatalog, command_world: WorldGraph, tmp_path: Path
+) -> None:
+    """
+    Every episode read from its line equals the episode written, its goal and state
+    included.
+    """
+    episodes = EpisodeGenerator(catalog=catalog, seed=0).generate_split(
+        split=DatasetSplit.TRAIN,
+        world_graphs=[
+            copy_world(world_graph=command_world, number=number) for number in range(3)
+        ],
+        episode_count=6,
+    )
+    path = tmp_path / f"{DatasetSplit.TRAIN}{DatasetFileName.EPISODE_SUFFIX}"
+    path.write_text(
+        "".join(episode.to_json_line() for episode in episodes), encoding="utf-8"
+    )
+
+    assert TaskBundle.read_json_lines(path=path) == episodes
+
+
+def test_split_with_too_few_worlds_raises(
+    catalog: CommandCatalog, command_world: WorldGraph
+) -> None:
+    """
+    When the worlds of a split give fewer episodes than it asks for, the export stops.
+    """
+    generator = EpisodeGenerator(catalog=catalog, seed=0, episodes_per_world=1)
+
+    with pytest.raises(TooFewWorlds):
+        generator.generate_split(
+            split=DatasetSplit.TRAIN, world_graphs=[command_world], episode_count=2
+        )
