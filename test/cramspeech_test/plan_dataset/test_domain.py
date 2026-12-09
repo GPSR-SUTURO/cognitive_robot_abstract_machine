@@ -9,13 +9,22 @@ from random import Random
 
 import pytest
 
+from krrood.utils import recursive_subclasses
+
 from cramspeech.plan_dataset.domain import (
     ActionTransitionEngine,
     BeliefOracle,
+    ClothingColor,
+    ClothingItem,
+    Discovery,
+    EscortRecord,
     FailureKind,
-    ObjectDiscovery,
+    GuestName,
+    GuestSpawner,
     ObjectLocation,
     PerceptionOracle,
+    PersonGesture,
+    PersonPosture,
     PersonState,
     SituationKind,
     SituationPerturber,
@@ -25,22 +34,36 @@ from cramspeech.plan_dataset.domain import (
 )
 from cramspeech.plan_dataset.exceptions import SeveralObjectsHeld
 from cramspeech.plan_dataset.plan_language import (
+    AnswerQuestionStep,
     CloseStep,
     CountObjectsStep,
+    CountPeopleStep,
     FindObjectStep,
+    FindOutStep,
+    FindPersonStep,
+    FollowStep,
     GiveStep,
+    GuideStep,
     NavigateToLocationStep,
     NavigateToPersonStep,
     ObjectSuperlative,
     OpenStep,
+    PersonFeature,
     PersonName,
     PickUpStep,
     PlaceStep,
+    PlanAction,
     PlanStep,
     SayStep,
     SayToken,
 )
-from cramspeech.plan_dataset.world import HouseholdItemNode, ObjectNode, WorldGraph
+from cramspeech.plan_dataset.world import (
+    HouseholdItemNode,
+    ObjectNode,
+    PlaceCapability,
+    PlaceNode,
+    WorldGraph,
+)
 
 
 # %% helpers
@@ -183,7 +206,7 @@ def test_fetching_from_a_closed_fridge(
         believed_object_locations=start_state.believed_object_locations | {given},
         person_beside_robot=PersonName.OPERATOR,
         discovered_objects=frozenset(
-            {ObjectDiscovery(words="tomato", object_identifiers=("tomato_1",))}
+            {Discovery(words="tomato", found_identifiers=("tomato_1",))}
         ),
         speech_log=(
             SpokenRecord(listener_name=PersonName.OPERATOR, text="here you are"),
@@ -728,3 +751,559 @@ def test_world_without_objects_allows_only_a_clean_map(
     )
 
     assert situation is None
+
+
+# %% people
+@pytest.fixture
+def guest_state(start_state: SymbolicState) -> SymbolicState:
+    """
+    :return: The start with three guests the map does not show: Angel waving at the
+        desk in the bedroom, Jane in the open kitchen, and Axel at the kitchen table,
+        who walks to the bedroom once met.
+    """
+    return replace(
+        start_state,
+        people=(
+            *start_state.people,
+            PersonState(
+                name=GuestName.ANGEL,
+                location_identifier="desk_1",
+                posture=PersonPosture.STANDING,
+                gesture=PersonGesture.WAVING,
+                clothing_color=ClothingColor.RED,
+                clothing_item=ClothingItem.JACKET,
+            ),
+            PersonState(
+                name=GuestName.JANE,
+                location_identifier="kitchen_1",
+                posture=PersonPosture.STANDING,
+                clothing_color=ClothingColor.ORANGE,
+                clothing_item=ClothingItem.COAT,
+            ),
+            PersonState(
+                name=GuestName.AXEL,
+                location_identifier="side_table_1",
+                posture=PersonPosture.STANDING,
+                gesture=PersonGesture.POINTING_LEFT,
+                clothing_color=ClothingColor.BLUE,
+                clothing_item=ClothingItem.SHIRT,
+                location_after_meeting="bedroom_1",
+            ),
+        ),
+    )
+
+
+def test_every_step_has_a_transition(world_graph: WorldGraph) -> None:
+    """
+    A step of the plan language that the engine cannot run would fail only in a plan
+    that uses it.
+    """
+    engine = ActionTransitionEngine(world_graph=world_graph, oracle=TruthOracle())
+
+    assert set(engine.step_transitions) == set(recursive_subclasses(PlanStep))
+
+
+@pytest.mark.parametrize(
+    ("name", "expected_words"),
+    [
+        pytest.param(
+            GuestName.ANGEL,
+            {
+                "angel",
+                "person",
+                "waving person",
+                "waving persons",
+                "standing person",
+                "standing persons",
+                "person wearing a red jacket",
+                "people wearing red jackets",
+            },
+            id="waving guest",
+        ),
+        pytest.param(
+            GuestName.JANE,
+            {
+                "jane",
+                "person",
+                "standing person",
+                "standing persons",
+                "person wearing an orange coat",
+                "people wearing orange coats",
+            },
+            id="guest without a gesture",
+        ),
+        pytest.param(PersonName.OPERATOR, {"operator"}, id="operator"),
+    ],
+)
+def test_words_that_fit_a_person(
+    guest_state: SymbolicState, name: str, expected_words: set[str]
+) -> None:
+    """
+    The descriptions are those of the official command generator.
+    """
+    assert guest_state.people_by_name[name].spoken_names == expected_words
+
+
+def test_robot_tells_the_operator_what_a_guest_wears(
+    world_graph: WorldGraph, guest_state: SymbolicState
+) -> None:
+    """
+    Finding the guest binds the words, and the clothing becomes the result.
+    """
+    engine = ActionTransitionEngine(world_graph=world_graph, oracle=TruthOracle())
+
+    state = run_steps(
+        engine=engine,
+        state=guest_state,
+        steps=[
+            NavigateToLocationStep(location_name="bedroom_1"),
+            FindPersonStep(person_descriptor="waving person"),
+            FindOutStep(person_name="waving person", feature=PersonFeature.CLOTHING),
+            NavigateToPersonStep(person_name=PersonName.OPERATOR),
+            SayStep(text=SayToken.RESULT),
+        ],
+        allowed_identifiers=reveal_everything(world_graph=world_graph),
+    )
+
+    assert state == replace(
+        guest_state,
+        robot_location="bedroom_1",
+        person_beside_robot=PersonName.OPERATOR,
+        discovered_people=frozenset(
+            {Discovery(words="waving person", found_identifiers=(GuestName.ANGEL,))}
+        ),
+        speech_log=(
+            SpokenRecord(listener_name=PersonName.OPERATOR, text="red jacket"),
+        ),
+    )
+
+
+def test_guest_walks_away_once_met(
+    world_graph: WorldGraph, guest_state: SymbolicState
+) -> None:
+    """
+    The robot goes to Axel at the table, and Axel leaves for the bedroom to stay there.
+    """
+    engine = ActionTransitionEngine(world_graph=world_graph, oracle=TruthOracle())
+
+    state = run_steps(
+        engine=engine,
+        state=guest_state,
+        steps=[FindPersonStep(person_descriptor="person pointing to the left")],
+        allowed_identifiers=reveal_everything(world_graph=world_graph),
+    )
+
+    axel = guest_state.people_by_name[GuestName.AXEL]
+    assert state.robot_location == axel.location_identifier
+    assert state.person_beside_robot is None
+    assert state.people_by_name[GuestName.AXEL] == replace(
+        axel, location_identifier="bedroom_1", location_after_meeting=None
+    )
+
+
+@pytest.mark.parametrize(
+    ("escort", "expected_record", "expected_location"),
+    [
+        pytest.param(
+            GuideStep(
+                person_name="person wearing an orange coat", destination="bedroom_1"
+            ),
+            EscortRecord(
+                person_name=GuestName.JANE,
+                action=PlanAction.GUIDE,
+                destination="bedroom_1",
+            ),
+            "bedroom_1",
+            id="guide",
+        ),
+        pytest.param(
+            FollowStep(person_name="person wearing an orange coat"),
+            EscortRecord(person_name=GuestName.JANE, action=PlanAction.FOLLOW),
+            "kitchen_1",
+            id="follow without a destination",
+        ),
+    ],
+)
+def test_escorted_guest_arrives_with_the_robot(
+    world_graph: WorldGraph,
+    guest_state: SymbolicState,
+    escort: PlanStep,
+    expected_record: EscortRecord,
+    expected_location: str,
+) -> None:
+    """
+    Jane stays beside the robot, at the destination if the step names one.
+    """
+    engine = ActionTransitionEngine(world_graph=world_graph, oracle=TruthOracle())
+
+    state = run_steps(
+        engine=engine,
+        state=guest_state,
+        steps=[
+            FindPersonStep(person_descriptor="person wearing an orange coat"),
+            escort,
+        ],
+        allowed_identifiers=reveal_everything(world_graph=world_graph),
+    )
+
+    assert state.escort_log == (expected_record,)
+    assert state.robot_location == expected_location
+    assert state.people_by_name[GuestName.JANE].location_identifier == expected_location
+    assert state.person_beside_robot == GuestName.JANE
+
+
+@pytest.mark.parametrize(
+    ("descriptor", "expected_count"),
+    [
+        pytest.param("person", "2", id="anyone"),
+        pytest.param("people wearing orange coats", "1", id="clothing"),
+        pytest.param("lying persons", "0", id="nobody"),
+    ],
+)
+def test_robot_counts_the_people_of_its_room(
+    world_graph: WorldGraph,
+    guest_state: SymbolicState,
+    descriptor: str,
+    expected_count: str,
+) -> None:
+    """
+    In the kitchen, Jane stands in the open and Axel at the table.
+
+    Angel is in the bedroom.
+    """
+    engine = ActionTransitionEngine(world_graph=world_graph, oracle=TruthOracle())
+
+    state = run_steps(
+        engine=engine,
+        state=guest_state,
+        steps=[CountPeopleStep(person_descriptor=descriptor)],
+        allowed_identifiers=reveal_everything(world_graph=world_graph),
+    )
+
+    assert state.last_result == expected_count
+
+
+def test_found_person_takes_an_object(
+    world_graph: WorldGraph, guest_state: SymbolicState
+) -> None:
+    """
+    The words a search bound name the person who receives the apple.
+    """
+    engine = ActionTransitionEngine(world_graph=world_graph, oracle=TruthOracle())
+
+    state = run_steps(
+        engine=engine,
+        state=guest_state,
+        steps=[
+            NavigateToLocationStep(location_name="side_table_1"),
+            PickUpStep(object_name="apple_1"),
+            NavigateToLocationStep(location_name="kitchen_1"),
+            FindPersonStep(person_descriptor="person wearing an orange coat"),
+            GiveStep(
+                object_name="apple_1", person_name="person wearing an orange coat"
+            ),
+        ],
+        allowed_identifiers=reveal_everything(world_graph=world_graph),
+    )
+
+    assert state.object_places["apple_1"] == ObjectLocation(
+        object_identifier="apple_1", location_identifier=GuestName.JANE
+    )
+    assert state.person_beside_robot == GuestName.JANE
+
+
+def test_robot_answers_the_question_of_the_operator(
+    world_graph: WorldGraph, guest_state: SymbolicState
+) -> None:
+    """
+    The answered person stays beside the robot.
+    """
+    engine = ActionTransitionEngine(world_graph=world_graph, oracle=TruthOracle())
+
+    state = run_steps(
+        engine=engine,
+        state=guest_state,
+        steps=[
+            NavigateToPersonStep(person_name=PersonName.OPERATOR),
+            AnswerQuestionStep(person_name=PersonName.OPERATOR),
+        ],
+        allowed_identifiers=reveal_everything(world_graph=world_graph),
+    )
+
+    assert state.answered_people == (PersonName.OPERATOR,)
+    assert state.person_beside_robot == PersonName.OPERATOR
+
+
+@pytest.mark.parametrize(
+    ("oracle", "steps", "revealed", "expected_failure"),
+    [
+        pytest.param(
+            TruthOracle(),
+            [NavigateToPersonStep(person_name=GuestName.ANGEL)],
+            set(),
+            FailureKind.UNREVEALED_ENTITY,
+            id="navigate to a guest the instruction did not name",
+        ),
+        pytest.param(
+            TruthOracle(),
+            [
+                NavigateToLocationStep(location_name="bedroom_1"),
+                FindPersonStep(person_descriptor="lying person"),
+            ],
+            set(),
+            FailureKind.PERSON_NOT_FOUND,
+            id="find nobody",
+        ),
+        pytest.param(
+            BeliefOracle(),
+            [FindPersonStep(person_descriptor="person")],
+            set(),
+            FailureKind.PERSON_NOT_FOUND,
+            id="find a guest the map does not show",
+        ),
+        pytest.param(
+            TruthOracle(),
+            [
+                NavigateToLocationStep(location_name="bedroom_1"),
+                FindPersonStep(person_descriptor="person pointing to the left"),
+            ],
+            set(),
+            FailureKind.PERSON_NOT_FOUND,
+            id="find a guest in another room",
+        ),
+        pytest.param(
+            TruthOracle(),
+            [
+                FindPersonStep(person_descriptor="person pointing to the left"),
+                SayStep(text="hello"),
+            ],
+            set(),
+            FailureKind.NO_LISTENER,
+            id="talk to a guest who walked away",
+        ),
+        pytest.param(
+            TruthOracle(),
+            [
+                NavigateToLocationStep(location_name="bedroom_1"),
+                FindOutStep(person_name="waving person", feature=PersonFeature.NAME),
+            ],
+            set(),
+            FailureKind.UNKNOWN_ENTITY,
+            id="find out about words no search bound",
+        ),
+        pytest.param(
+            TruthOracle(),
+            [FindOutStep(person_name=GuestName.ANGEL, feature=PersonFeature.NAME)],
+            {GuestName.ANGEL},
+            FailureKind.WRONG_LOCATION,
+            id="find out from afar",
+        ),
+        pytest.param(
+            TruthOracle(),
+            [
+                FindPersonStep(person_descriptor="person wearing an orange coat"),
+                FindOutStep(
+                    person_name="person wearing an orange coat",
+                    feature=PersonFeature.GESTURE,
+                ),
+            ],
+            set(),
+            FailureKind.FEATURE_UNKNOWN,
+            id="find out the gesture of a person who makes none",
+        ),
+        pytest.param(
+            TruthOracle(),
+            [AnswerQuestionStep(person_name=PersonName.OPERATOR)],
+            set(),
+            FailureKind.WRONG_LOCATION,
+            id="answer from afar",
+        ),
+        pytest.param(
+            TruthOracle(),
+            [FollowStep(person_name=GuestName.ANGEL)],
+            {GuestName.ANGEL},
+            FailureKind.WRONG_LOCATION,
+            id="follow from afar",
+        ),
+        pytest.param(
+            TruthOracle(),
+            [GuideStep(person_name=GuestName.ANGEL, destination="kitchen_1")],
+            {GuestName.ANGEL},
+            FailureKind.WRONG_LOCATION,
+            id="guide from afar",
+        ),
+        pytest.param(
+            TruthOracle(),
+            [
+                NavigateToPersonStep(person_name=GuestName.ANGEL),
+                GuideStep(person_name=GuestName.ANGEL, destination="garage_1"),
+            ],
+            {GuestName.ANGEL, "garage_1"},
+            FailureKind.UNREVEALED_ENTITY,
+            id="guide to a room that does not exist",
+        ),
+    ],
+)
+def test_people_step_that_cannot_run_names_the_reason(
+    world_graph: WorldGraph,
+    guest_state: SymbolicState,
+    oracle: PerceptionOracle,
+    steps: list[PlanStep],
+    revealed: set[str],
+    expected_failure: FailureKind,
+) -> None:
+    """
+    Every step but the last runs.
+
+    The robot starts in the kitchen, and the instruction names only the guests in
+    *revealed*.
+    """
+    engine = ActionTransitionEngine(world_graph=world_graph, oracle=oracle)
+
+    outcome = run_steps(
+        engine=engine,
+        state=guest_state,
+        steps=steps,
+        allowed_identifiers=reveal_everything(world_graph=world_graph) | revealed,
+    )
+
+    assert outcome is expected_failure
+
+
+# %% guests
+@pytest.mark.parametrize(
+    ("capability", "expected_posture"),
+    [
+        pytest.param(PlaceCapability.SEAT, PersonPosture.SITTING, id="seat"),
+        pytest.param(PlaceCapability.BED, PersonPosture.LAYING, id="bed"),
+        pytest.param(
+            PlaceCapability.SUPPORTING_SURFACE, PersonPosture.STANDING, id="table"
+        ),
+    ],
+)
+def test_guest_takes_the_posture_the_place_suits(
+    capability: PlaceCapability, expected_posture: PersonPosture
+) -> None:
+    """
+    A guest sits on a seat, lies on a bed, and stands at anything else.
+    """
+    place = PlaceNode(
+        identifier="place_1",
+        label="place",
+        room_identifier="kitchen_1",
+        capabilities=frozenset({capability}),
+    )
+
+    assert GuestSpawner.suited_posture(place=place) is expected_posture
+
+
+def test_guests_stay_where_people_can_be(
+    world_graph: WorldGraph, start_state: SymbolicState
+) -> None:
+    """
+    Every guest name is used once, and every guest met at a place walks to the other
+    room.
+
+    Nobody waits at the fridge, and the map shows only the operator.
+    """
+    spawner = GuestSpawner(
+        world_graph=world_graph,
+        minimum_guest_count=len(GuestName),
+        maximum_guest_count=len(GuestName),
+        walking_guest_probability=1.0,
+    )
+
+    state = spawner.spawn_guests(state=start_state, random_number_generator=Random(0))
+
+    guests = state.people[len(start_state.people) :]
+    places = world_graph.places_by_identifier
+    assert {guest.name for guest in guests} == set(GuestName)
+    assert {guest.location_identifier for guest in guests} <= {
+        "kitchen_1",
+        "bedroom_1",
+        "side_table_1",
+        "desk_1",
+    }
+    for guest in guests:
+        place = places.get(guest.location_identifier)
+        assert guest.location_after_meeting == (
+            None
+            if place is None
+            else ({"kitchen_1", "bedroom_1"} - {place.room_identifier}).pop()
+        )
+    assert state.believed_people == start_state.believed_people
+
+
+def test_new_search_replaces_the_old_one_for_the_same_words(
+    world_graph: WorldGraph, guest_state: SymbolicState
+) -> None:
+    """
+    The words then name the person the robot found in the bedroom, not Jane.
+    """
+    engine = ActionTransitionEngine(world_graph=world_graph, oracle=TruthOracle())
+
+    state = run_steps(
+        engine=engine,
+        state=guest_state,
+        steps=[
+            FindPersonStep(person_descriptor="standing person"),
+            NavigateToLocationStep(location_name="bedroom_1"),
+            FindPersonStep(person_descriptor="standing person"),
+        ],
+        allowed_identifiers=reveal_everything(world_graph=world_graph),
+    )
+
+    assert state.discovered_people == {
+        Discovery(words="standing person", found_identifiers=(GuestName.ANGEL,))
+    }
+
+
+def test_map_follows_a_guided_person(
+    world_graph: WorldGraph, guest_state: SymbolicState
+) -> None:
+    """
+    When the map shows every guest, guiding Jane moves her on the map as in the truth.
+    """
+    engine = ActionTransitionEngine(world_graph=world_graph, oracle=BeliefOracle())
+
+    state = run_steps(
+        engine=engine,
+        state=replace(guest_state, believed_people=guest_state.people),
+        steps=[
+            FindPersonStep(person_descriptor="person wearing an orange coat"),
+            GuideStep(
+                person_name="person wearing an orange coat", destination="bedroom_1"
+            ),
+        ],
+        allowed_identifiers=reveal_everything(world_graph=world_graph),
+    )
+
+    assert state.believed_people == state.people
+    assert (
+        state.believed_people_by_name[GuestName.JANE].location_identifier == "bedroom_1"
+    )
+
+
+def test_person_asked_for_a_feature_hears_the_result(
+    world_graph: WorldGraph, guest_state: SymbolicState
+) -> None:
+    """
+    The robot comes to the desk without a search, asks Angel the name and says it back.
+    """
+    engine = ActionTransitionEngine(world_graph=world_graph, oracle=TruthOracle())
+
+    state = run_steps(
+        engine=engine,
+        state=guest_state,
+        steps=[
+            NavigateToLocationStep(location_name="desk_1"),
+            FindOutStep(person_name=GuestName.ANGEL, feature=PersonFeature.NAME),
+            SayStep(text=SayToken.RESULT),
+        ],
+        allowed_identifiers=reveal_everything(world_graph=world_graph)
+        | {GuestName.ANGEL},
+    )
+
+    assert state.speech_log == (
+        SpokenRecord(listener_name=GuestName.ANGEL, text=GuestName.ANGEL),
+    )
