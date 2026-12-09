@@ -46,8 +46,9 @@ listening raises `MicrophoneStopped` when the device stops delivering audio.
 
 ## Plans from an instruction
 
-`PlanModel` turns a spoken instruction into plans with a trained language model in GGUF format,
-run by [llama.cpp](https://github.com/ggml-org/llama.cpp):
+`PlanModel` turns a spoken instruction into a plan with a language model in GGUF format, run by
+[llama.cpp](https://github.com/ggml-org/llama.cpp). Before it names a room or a place, the model
+looks it up with the world query tool:
 
 ```python
 from pathlib import Path
@@ -57,13 +58,19 @@ from cramspeech.inference.plan_model import PlanModel
 plan_model = PlanModel(model_path=Path("plan-q4.gguf"))
 
 transcript = recognizer.hear_next_utterance(timeout=10.0)
-instruction_plans = plan_model.write_plans(transcript.text)
-for plan in instruction_plans.plans:            # one plan per task of the instruction
-    print(plan.summary, plan.steps)
+conversation = plan_model.plan_instruction(
+    instruction=transcript.text,
+    world_graph=world_graph,          # the map, for example from WorldGraphReader
+    robot_location="kitchen_1",
+)
+for exchange in conversation.exchanges:          # what the model looked up
+    print(exchange.turn.queries, exchange.responses)
+print(conversation.plan_turn.plan.to_python_text())
 ```
 
-- The model can only write what [`plan_grammar.gbnf`](src/cramspeech/inference/resources/plan_grammar.gbnf)
-  allows: the plan format it was trained on, with any words for objects, locations and people.
+- Each turn is held by a grammar to calls of the world query tool or a plan in the plan
+  language. A plan names only the robot location and the rooms and places an answer showed.
+- After `maximum_query_turn_count` turns of queries, the model has to give the plan.
 - The model is loaded on the first instruction and then kept.
 
 ## Training data
@@ -97,9 +104,18 @@ gpsr-export-dataset --archive-directory data/procthor_houses/_archives \
   time, and cached in `~/.cache/huggingface/hub` (`small` is about 480 MB). To fetch it
   beforehand: `python -c "import faster_whisper; faster_whisper.download_model('small')"`.
 - `nlp-listen` needs a sourced ROS 2 installation. The Python API works without ROS.
-- As installed, llama-cpp-python runs `PlanModel` on the CPU. On a laptop with an NVIDIA graphics
-  card and the CUDA toolkit, rebuild llama-cpp-python once with CUDA switched on, and the model
-  runs on the graphics card from then on:
+- As installed, llama-cpp-python runs `PlanModel` on the CPU. With an AMD graphics card, build
+  it with Vulkan, which needs `sudo apt install glslc spirv-headers libvulkan-dev`:
+
+  ```bash
+  CMAKE_ARGS="-DGGML_VULKAN=on" uv sync --extra speech --active --inexact \
+      --reinstall-package llama-cpp-python --no-cache
+  ```
+
+  Set `GGML_VK_VISIBLE_DEVICES=0` if the computer also has a graphics chip in its processor,
+  so the model runs on the graphics card alone.
+- On a laptop with an NVIDIA graphics card and the CUDA toolkit, rebuild llama-cpp-python once
+  with CUDA switched on, and the model runs on the graphics card from then on:
 
   ```bash
   CMAKE_ARGS="-DGGML_CUDA=on" uv sync --extra speech --active --inexact \
@@ -107,5 +123,5 @@ gpsr-export-dataset --archive-directory data/procthor_houses/_archives \
   ```
 
   Run it again whenever llama-cpp-python is updated, since a new version is built for the CPU
-  again. `PlanModel` needs no setting for either: `ComputeDevice.GPU`, the default, uses the
-  graphics card when the build has CUDA and the CPU otherwise.
+  again. `PlanModel` needs no setting for any build: `ComputeDevice.GPU`, the default, uses the
+  graphics card when the build has CUDA or Vulkan and the CPU otherwise.

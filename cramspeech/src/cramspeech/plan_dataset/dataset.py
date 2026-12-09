@@ -469,9 +469,34 @@ class MultiTurnChatFormatter:
     def render_conversation(self, *, conversation: PlanningConversation) -> str:
         """
         :param conversation: The conversation to write.
-        :return: Every message, each closed by its end tag and a line feed. The first
-            user message names where the robot stands, and the answers to the calls of
-            one turn share one user message.
+        :return: The prompt of :meth:`render_prompt` followed by the plan turn and its
+            end tag and a line feed.
+        """
+        prompt = self.render_prompt(
+            instruction=conversation.instruction,
+            robot_location=conversation.robot_location,
+            exchanges=conversation.exchanges,
+        )
+        plan_text = conversation.plan_turn.render_text(
+            reasoning_format=self.reasoning_format
+        )
+        return f"{prompt}{plan_text}{ChatMarkup.MESSAGE_END}\n"
+
+    def render_prompt(
+        self,
+        *,
+        instruction: str,
+        robot_location: str,
+        exchanges: tuple[QueryExchange, ...],
+    ) -> str:
+        """
+        :param instruction: What the operator says.
+        :param robot_location: The room or place the robot stands at.
+        :param exchanges: The queries so far and their answers.
+        :return: Every message so far, each closed by its end tag and a line feed, and
+            the opening of the next assistant turn. The first user message names where
+            the robot stands, and the answers to the calls of one turn share one user
+            message.
         """
         messages = (
             []
@@ -481,13 +506,10 @@ class MultiTurnChatFormatter:
         messages.append(
             (
                 ChatRole.USER,
-                (
-                    f"{PromptHeader.ROBOT_LOCATION}: {conversation.robot_location}\n"
-                    f"{conversation.instruction}"
-                ),
+                f"{PromptHeader.ROBOT_LOCATION}: {robot_location}\n{instruction}",
             )
         )
-        for exchange in conversation.exchanges:
+        for exchange in exchanges:
             messages.append(
                 (
                     ChatRole.ASSISTANT,
@@ -504,17 +526,12 @@ class MultiTurnChatFormatter:
                     ),
                 )
             )
-        messages.append(
-            (
-                ChatRole.ASSISTANT,
-                conversation.plan_turn.render_text(
-                    reasoning_format=self.reasoning_format
-                ),
+        return (
+            "".join(
+                f"{ChatMarkup.MESSAGE_START}{role}\n{text}{ChatMarkup.MESSAGE_END}\n"
+                for role, text in messages
             )
-        )
-        return "".join(
-            f"{ChatMarkup.MESSAGE_START}{role}\n{text}{ChatMarkup.MESSAGE_END}\n"
-            for role, text in messages
+            + f"{ChatMarkup.MESSAGE_START}{ChatRole.ASSISTANT}\n"
         )
 
 
