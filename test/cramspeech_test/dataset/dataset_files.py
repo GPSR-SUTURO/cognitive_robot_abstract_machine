@@ -21,3 +21,21 @@ class ModelOutputFile(PathEnumeration):
     The plans the trained model wrote for a training instruction with two tasks:
     bringing an object, and counting objects and telling the count.
     """
+
+
+# %% ProcTHOR houses
+class ProcthorHouseFile(PathEnumeration):
+    """
+    Handwritten houses in the format of the ProcTHOR archives, one house per line.
+    """
+
+    FURNISHED_HOUSE_AND_BOXES = Path(__file__).parent / "procthor_houses.jsonl"
+    """
+    A house with four rooms, and a bedroom with three boxes of which only the first one
+    holds an object.
+    """
+
+    UNKNOWN_ROOM = Path(__file__).parent / "procthor_house_with_unknown_room.jsonl"
+    """
+    A house whose only room is an observatory.
+    """
