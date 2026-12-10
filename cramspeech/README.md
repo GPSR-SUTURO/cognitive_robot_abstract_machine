@@ -164,6 +164,10 @@ HIP_VISIBLE_DEVICES=0 ~/.envs/unsloth/bin/python -m cramspeech.plan_training.rl 
   world query tool. `PlanModel` and `gpsr-evaluate` must get the same.
 - The model learns only the assistant turns: the instruction, the tool answers and the general
   questions are masked out of the loss.
+- To see whether the model learns the chats by heart, write chats of the validation split with
+  `gpsr-training-chats --split validation --general-chat-share 0` and pass them to the
+  fine-tuning as `--validation-chat-path`. The run then measures their loss every 50 steps and
+  keeps the adapter of the lowest one.
 - `--help` lists every setting. The run writes `lora_adapter/`, `tensorboard/`, `summary.json`
   and the GGUF file in `merged_model_gguf/`. The run directory must not exist yet.
 - Unsloth is not part of the CRAM workspace, because it pins older versions of `transformers`

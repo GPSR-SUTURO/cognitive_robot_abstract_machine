@@ -324,9 +324,14 @@ class TrainingChatCommandLine(CommandLineSettings):
     The file the chats go into, one per line.
     """
 
+    split: DatasetSplit = DatasetSplit.TRAIN
+    """
+    The split whose episodes the chats are made of.
+    """
+
     episode_count: int = 500
     """
-    How many episodes of the training split, the first ones, the model learns.
+    How many episodes of :attr:`split`, the first ones, become chats.
     """
 
     general_chat_share: float = 0.15
@@ -349,14 +354,13 @@ class TrainingChatCommandLine(CommandLineSettings):
         """
         Read the settings from the command line and write the chats.
 
-        :raises TooFewEpisodes: If the training split holds fewer episodes than asked
-            for.
+        :raises TooFewEpisodes: If the split holds fewer episodes than asked for.
         """
         logging.basicConfig(level=logging.INFO)
         settings = cls.from_command_line(arguments=sys.argv[1:])
         episodes = TaskBundle.read_json_lines(
             path=settings.dataset_directory
-            / f"{DatasetSplit.TRAIN}{DatasetFileName.EPISODE_SUFFIX}"
+            / f"{settings.split}{DatasetFileName.EPISODE_SUFFIX}"
         )
         if len(episodes) < settings.episode_count:
             raise TooFewEpisodes(

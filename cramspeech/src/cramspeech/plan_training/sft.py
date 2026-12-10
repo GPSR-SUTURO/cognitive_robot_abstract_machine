@@ -26,7 +26,7 @@ from krrood.adapters.json_serializer import to_json
 from krrood.patterns.path_enumeration import PathEnumeration
 from peft import PeftModel
 from transformers import PreTrainedTokenizerBase
-from transformers.trainer_utils import SaveStrategy, SchedulerType
+from transformers.trainer_utils import IntervalStrategy, SaveStrategy, SchedulerType
 from trl import SFTConfig, SFTTrainer
 from typing_extensions import Sequence
 
@@ -196,6 +196,17 @@ class FineTuningConfiguration(CommandLineSettings):
     The optimizer steps between two logged training losses.
     """
 
+    validation_chat_path: Path | None = None
+    """
+    Chats the model never learns, whose loss shows whether it learns the chats by
+    heart. With them, the run keeps the adapter of the lowest validation loss.
+    """
+
+    validation_interval_steps: int = 50
+    """
+    The optimizer steps between two measurements of the validation loss.
+    """
+
     seed: int = 0
     """
     Seeds the LoRA initialization and the order of training.
@@ -282,6 +293,11 @@ class TrainerLogKey(StrEnum):
     The training loss of the steps since the last log.
     """
 
+    VALIDATION_LOSS = "eval_loss"
+    """
+    The loss on the validation chats.
+    """
+
 
 # %% summary
 @dataclass(frozen=True, kw_only=True)
@@ -320,6 +336,16 @@ class FineTuningSummary:
     The logged training losses, in order.
     """
 
+    validation_losses: tuple[float, ...]
+    """
+    The measured validation losses, in order, none without validation chats.
+    """
+
+    kept_step: int
+    """
+    The optimizer step whose adapter the run saved and exported.
+    """
+
 
 # %% fine-tuning
 @dataclass(kw_only=True)
@@ -353,6 +379,16 @@ class PlanModelFineTuning:
             model=model,
             tokenizer=tokenizer,
             dataset=self.tokenize_chats(chats=chats, tokenizer=tokenizer),
+            validation_dataset=(
+                None
+                if configuration.validation_chat_path is None
+                else self.tokenize_chats(
+                    chats=TrainingChat.read_json_lines(
+                        path=configuration.validation_chat_path
+                    ),
+                    tokenizer=tokenizer,
+                )
+            ),
         )
         started_at = time.monotonic()
         trainer.train()
@@ -370,6 +406,12 @@ class PlanModelFineTuning:
                 for entry in trainer.state.log_history
                 if TrainerLogKey.TRAINING_LOSS in entry
             ),
+            validation_losses=tuple(
+                entry[TrainerLogKey.VALIDATION_LOSS]
+                for entry in trainer.state.log_history
+                if TrainerLogKey.VALIDATION_LOSS in entry
+            ),
+            kept_step=trainer.state.best_global_step or trainer.state.global_step,
         )
         (run_directory / RunDirectoryEntry.SUMMARY).write_text(
             json.dumps(to_json(summary), indent=2) + "\n"
@@ -411,19 +453,28 @@ class PlanModelFineTuning:
         model: PeftModel,
         tokenizer: PreTrainedTokenizerBase,
         dataset: Dataset,
+        validation_dataset: Dataset | None,
     ) -> SFTTrainer:
         """
         :param model: The model to train.
         :param tokenizer: Its tokenizer.
         :param dataset: The tokens of the chats with the mask of the learned tokens.
+        :param validation_dataset: The tokens of the validation chats, in the same form.
         :return: A trainer that learns only the masked tokens for a fixed number of
-            steps.
+            steps and, given validation chats, ends with the adapter of their lowest
+            loss.
         """
         configuration = self.configuration
+        validation_interval = (
+            IntervalStrategy.NO
+            if validation_dataset is None
+            else IntervalStrategy.STEPS
+        )
         return SFTTrainer(
             model=model,
             processing_class=tokenizer,
             train_dataset=dataset,
+            eval_dataset=validation_dataset,
             args=SFTConfig(
                 output_dir=str(
                     configuration.run_directory / RunDirectoryEntry.CHECKPOINTS
@@ -439,7 +490,14 @@ class PlanModelFineTuning:
                 optim=configuration.optimizer.value,
                 # Padding-free batches crash the backward pass of Qwen2.5 on ROCm.
                 padding_free=False,
-                save_strategy=SaveStrategy.NO,
+                eval_strategy=validation_interval,
+                eval_steps=configuration.validation_interval_steps,
+                per_device_eval_batch_size=configuration.training_batch_size,
+                save_strategy=SaveStrategy(validation_interval.value),
+                save_steps=configuration.validation_interval_steps,
+                load_best_model_at_end=validation_dataset is not None,
+                metric_for_best_model=TrainerLogKey.VALIDATION_LOSS.value,
+                greater_is_better=False,
                 logging_steps=configuration.logging_interval_steps,
                 report_to=[ExperimentTracker.TENSORBOARD.value],
                 seed=configuration.seed,

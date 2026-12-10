@@ -4,6 +4,7 @@ The chats a plan model is fine-tuned on.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ import pytest
 from cramspeech.plan_dataset.commands import CommandCatalog
 from cramspeech.plan_dataset.dataset import (
     ChatMarkup,
+    DatasetFileName,
     DatasetSplit,
     EpisodeGenerator,
     MultiTurnChatFormatter,
@@ -29,6 +31,7 @@ from cramspeech.plan_training.training_chats import (
     PlanTurnReward,
     PlanTurnTask,
     TrainingChat,
+    TrainingChatCommandLine,
     TrainingChatMix,
 )
 
@@ -105,6 +108,52 @@ def test_training_chats_read_back_to_themselves(
     TrainingChat.write_json_lines(path=path, records=chats)
 
     assert TrainingChat.read_json_lines(path=path) == chats
+
+
+def test_command_line_writes_the_chats_of_the_chosen_split(
+    episodes: list[TaskBundle],
+    general_chats: list[GeneralChat],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The chats come from the split the command line names, not from the training split.
+    """
+    (
+        tmp_path / f"{DatasetSplit.VALIDATION}{DatasetFileName.EPISODE_SUFFIX}"
+    ).write_text("".join(episode.to_json_line() for episode in episodes))
+    GeneralChat.write_json_lines(
+        path=tmp_path / "general_chats.jsonl", records=general_chats
+    )
+    output_path = tmp_path / "chats.jsonl"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "gpsr-training-chats",
+            "--dataset-directory",
+            str(tmp_path),
+            "--general-chat-path",
+            str(tmp_path / "general_chats.jsonl"),
+            "--output-path",
+            str(output_path),
+            "--split",
+            DatasetSplit.VALIDATION.value,
+            "--episode-count",
+            str(len(episodes)),
+            "--general-chat-share",
+            "0",
+        ],
+    )
+
+    TrainingChatCommandLine.run()
+
+    assert (
+        TrainingChat.read_json_lines(path=output_path)
+        == TrainingChatMix(
+            episodes=episodes, general_chats=general_chats, general_chat_share=0.0
+        ).render_chats()
+    )
 
 
 def test_general_chat_learns_only_the_answer(general_chats: list[GeneralChat]) -> None:
