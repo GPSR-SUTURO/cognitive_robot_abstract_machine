@@ -143,20 +143,23 @@ HIP_VISIBLE_DEVICES=0 ~/.envs/unsloth/bin/python -m cramspeech.plan_training.sft
     --chat-path chats.jsonl --run-directory runs/compact_room_lines
 ```
 
-Reinforcement learning then improves the plan turn of the fine-tuned model with Dr. GRPO. The
-model writes eight plans after the queries and answers of the oracle, and each plan is rewarded
-by running it on the truth of the world:
+Reinforcement learning then improves the fine-tuned model with Dr. GRPO. In `conversation`
+mode the model plans four times per episode, asks for the world itself and gets the real
+answers. Each conversation is rewarded by running its plan on the truth of the world, as
+`gpsr-evaluate` does. Only the tokens the model wrote are learned:
 
 ```bash
-# 4. The plan turns of training episodes 500 to 1499, in the variant of the fine-tuning.
-gpsr-plan-turn-tasks --dataset-directory data/gpsr_planner_dataset --output-path plan_turns.jsonl
-
-# 5. Dr. GRPO for 200 steps from the fine-tuned adapter, then GGUF.
-HIP_VISIBLE_DEVICES=0 ~/.envs/unsloth/bin/python -m cramspeech.plan_training.rl \
-    --task-path plan_turns.jsonl --adapter-directory runs/compact_room_lines/lora_adapter \
-    --run-directory runs/compact_room_lines_grpo
+# 4. Dr. GRPO for 200 steps on training episodes 500 to 1499, from the fine-tuned adapter.
+export PYTHONPATH=$PYTHONPATH:$PWD/krrood/krrood-ontomatic/src:$PWD/krrood/krrood-code-generation/src
+HIP_VISIBLE_DEVICES=0 ~/.envs/unsloth/bin/python -m cramspeech.plan_training.rl conversation \
+    --dataset-directory data/gpsr_planner_dataset \
+    --adapter-directory runs/compact_room_lines/lora_adapter --run-directory runs/grpo
 ```
 
+- `plan_turn` mode instead reinforces only the plan after the queries and answers of the
+  oracle, from the file `gpsr-plan-turn-tasks` writes. It teaches the model to stop asking, so
+  `conversation` is the mode to use.
+- The world query tool needs `rdflib` and `inflection` in the Unsloth environment.
 - `--query-signature` and `--response-format` of `gpsr-training-chats` choose the variant of the
   world query tool. `PlanModel` and `gpsr-evaluate` must get the same.
 - The model learns only the assistant turns: the instruction, the tool answers and the general

@@ -9,6 +9,8 @@ from pathlib import Path
 
 from krrood.exceptions import DataclassException
 
+from cramspeech.plan_dataset.exceptions import PlanLanguageError
+
 
 # %% training data
 @dataclass(kw_only=True)
@@ -75,3 +77,23 @@ class RunDirectoryExists(DataclassException):
 
     def suggest_correction(self) -> str:
         return "Give the run a directory that does not exist yet."
+
+
+# %% conversation rollouts
+@dataclass(kw_only=True)
+class QueryTurnLimitReached(PlanLanguageError):
+    """
+    Raised when a model asks for the world once more after its last allowed turn of
+    queries.
+    """
+
+    query_turn_count: int
+    """
+    How many turns of queries the model may write.
+    """
+
+    def error_message(self) -> str:
+        return f"The model wrote more than {self.query_turn_count} turns of queries."
+
+    def suggest_correction(self) -> str:
+        return "Write the plan once the answers so far are enough."
