@@ -387,6 +387,12 @@ class PlanModel(InstructionPlanner, QuestionAnswerer):
     How the answers of the world query tool look, as the model was trained on them.
     """
 
+    planning_temperature: float = 0.0
+    """
+    The temperature the turns of a plan are sampled at. Zero always takes the likeliest
+    token, so an instruction always gives the same plan.
+    """
+
     @classproperty
     def greedy_temperature(cls) -> float:
         """
@@ -483,7 +489,7 @@ class PlanModel(InstructionPlanner, QuestionAnswerer):
             text=self.complete_text(
                 prompt=prompt,
                 maximum_token_count=self.maximum_turn_token_count,
-                temperature=self.greedy_temperature,
+                temperature=self.planning_temperature,
                 grammar=LlamaGrammar.from_string(grammar.to_gbnf_text(), verbose=False),
             ),
             reasoning_format=self.reasoning_format,

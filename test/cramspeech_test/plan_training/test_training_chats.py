@@ -10,12 +10,14 @@ import pytest
 
 from cramspeech.plan_dataset.commands import CommandCatalog
 from cramspeech.plan_dataset.dataset import (
+    ChatMarkup,
     DatasetSplit,
     EpisodeGenerator,
     MultiTurnChatFormatter,
     OracleTrajectoryBuilder,
     TaskBundle,
 )
+from cramspeech.plan_dataset.planning import PlanRewardScorer, PlanVerifier
 from cramspeech.plan_dataset.world import (
     QuerySignature,
     WorldGraph,
@@ -24,6 +26,8 @@ from cramspeech.plan_dataset.world import (
 from cramspeech.plan_training.exceptions import TooFewGeneralChats
 from cramspeech.plan_training.training_chats import (
     GeneralChat,
+    PlanTurnReward,
+    PlanTurnTask,
     TrainingChat,
     TrainingChatMix,
 )
@@ -124,3 +128,99 @@ def test_mix_short_of_general_chats_raises(
 
     with pytest.raises(TooFewGeneralChats):
         mix.render_chats()
+
+
+# %% plan turns
+@pytest.mark.parametrize(
+    "response_format",
+    [WorldResponseFormat.COMPACT_ROOM_LINES, WorldResponseFormat.JSON],
+)
+def test_plan_turn_prompt_is_the_oracle_conversation_up_to_its_plan(
+    episodes: list[TaskBundle], response_format: WorldResponseFormat
+) -> None:
+    """
+    The prompt of a plan turn followed by the plan of the oracle is the whole oracle
+    conversation in the variant.
+    """
+    episode = episodes[0]
+    conversation = OracleTrajectoryBuilder(
+        world_graph=episode.world_graph,
+        query_signature=QuerySignature.QUERY_AND_LOCATION,
+        response_format=response_format,
+    ).build_conversation(drawn_instruction=episode.drawn_instruction)
+
+    task = PlanTurnTask.from_episode(
+        episode=episode,
+        query_signature=QuerySignature.QUERY_AND_LOCATION,
+        response_format=response_format,
+    )
+
+    assert MultiTurnChatFormatter().render_conversation(conversation=conversation) == (
+        f"{task.prompt}{conversation.plan_turn.render_text()}{ChatMarkup.MESSAGE_END}\n"
+    )
+
+
+def test_plan_reward_is_the_reward_of_the_verified_plan(
+    episodes: list[TaskBundle],
+) -> None:
+    """
+    A written plan gets the reward its verification on the truth of the world gives,
+    with the identifiers the queries of the oracle showed.
+    """
+    episode = episodes[0]
+    drawn_instruction = episode.drawn_instruction
+    conversation = OracleTrajectoryBuilder(
+        world_graph=episode.world_graph
+    ).build_conversation(drawn_instruction=drawn_instruction)
+    oracle_plan = drawn_instruction.plan.to_python_text()
+    completions = [
+        oracle_plan,
+        "\n".join(oracle_plan.splitlines()[:-1]),
+        "navigate(",
+    ]
+    scorer = PlanRewardScorer()
+
+    rewards = PlanTurnReward(
+        tasks=[PlanTurnTask.from_episode(episode=episode)], scorer=scorer
+    ).score_completions(completions=completions, task_index=[0, 0, 0])
+
+    assert rewards == [
+        scorer.score_plan(
+            report=PlanVerifier(world_graph=episode.world_graph).verify_plan(
+                plan_text=completion,
+                goal=drawn_instruction.goal,
+                state=drawn_instruction.state,
+                allowed_identifiers=episode.shown_identifiers(
+                    queries=conversation.queries
+                ),
+            ),
+            optimal_step_count=len(drawn_instruction.plan.steps),
+            query_count=0,
+            query_budget=0,
+        )
+        for completion in completions
+    ]
+    assert rewards[0] > rewards[1]
+
+
+def test_plan_turn_tasks_read_back_to_themselves(
+    episodes: list[TaskBundle], tmp_path: Path
+) -> None:
+    """
+    The file of plan turns holds each task with its world and instruction.
+    """
+    tasks = [PlanTurnTask.from_episode(episode=episode) for episode in episodes]
+    path = tmp_path / "tasks.jsonl"
+
+    PlanTurnTask.write_json_lines(path=path, records=tasks)
+
+    assert [
+        task.score_plan_text(
+            text=episode.drawn_instruction.plan.to_python_text(),
+            scorer=PlanRewardScorer(),
+        )
+        for task, episode in zip(PlanTurnTask.read_json_lines(path=path), episodes)
+    ] == [1.0, 1.0]
+    assert [task.prompt for task in PlanTurnTask.read_json_lines(path=path)] == [
+        task.prompt for task in tasks
+    ]

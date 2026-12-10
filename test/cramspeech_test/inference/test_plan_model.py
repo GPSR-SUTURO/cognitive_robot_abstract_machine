@@ -138,6 +138,29 @@ def test_model_searches_in_the_variant_it_was_trained_on(kitchen: WorldGraph) ->
     )
 
 
+def test_turns_are_sampled_at_the_planning_temperature(kitchen: WorldGraph) -> None:
+    """
+    Every turn of a plan is sampled at the planning temperature, while a question is
+    still answered greedily.
+    """
+    plan_model = PlanModel(model_path=Path("plan_model.gguf"), planning_temperature=0.7)
+    query_turn = QueryTurn(queries=(WorldQuery(object_name="apple"),))
+    plan_turn = PlanTurn(
+        plan=InstructionPlan.from_python_text(text='navigate(location="table_1")')
+    )
+    language_model = LanguageModelWritingTurns(
+        turns=[query_turn.render_text(), plan_turn.render_text(), "Paris."]
+    )
+    plan_model.language_model = language_model
+
+    plan_model.plan_instruction(
+        instruction="Go to the apple.", world_graph=kitchen, robot_location="kitchen_1"
+    )
+    plan_model.answer_question(question="What is the capital of France?")
+
+    assert language_model.temperatures == [0.7, 0.7, PlanModel.greedy_temperature]
+
+
 def test_cut_off_turn_is_returned_as_an_error(kitchen: WorldGraph) -> None:
     """
     A turn that stops in the middle of a call is no plan, and planning stops.

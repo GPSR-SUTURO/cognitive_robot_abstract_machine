@@ -1,6 +1,7 @@
 """
-The chats a plan model is fine-tuned on: oracle conversations of dataset episodes and
-general chats that keep it answering what it knew before.
+The training data of a plan model: the chats of fine-tuning, oracle conversations and
+general chats that keep it answering what it knew before, and the plan turns of
+reinforcement learning with what judges them.
 """
 
 from __future__ import annotations
@@ -12,8 +13,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from krrood.adapters.json_serializer import from_json, to_json
-from typing_extensions import Self, Sequence
+from typing_extensions import Any, Self, Sequence
 
+from cramspeech.plan_dataset.commands import DrawnInstruction
 from cramspeech.plan_dataset.dataset import (
     ChatMessage,
     ChatRole,
@@ -24,7 +26,12 @@ from cramspeech.plan_dataset.dataset import (
     OracleTrajectoryBuilder,
     TaskBundle,
 )
-from cramspeech.plan_dataset.world import QuerySignature, WorldResponseFormat
+from cramspeech.plan_dataset.planning import PlanRewardScorer, PlanVerifier
+from cramspeech.plan_dataset.world import (
+    QuerySignature,
+    WorldGraph,
+    WorldResponseFormat,
+)
 from cramspeech.plan_training.command_line import CommandLineSettings
 from cramspeech.plan_training.exceptions import TooFewEpisodes, TooFewGeneralChats
 
@@ -100,6 +107,119 @@ class TrainingChat(JsonLineRecord):
     """
     The text of the chat in order, each piece marked as learned or not.
     """
+
+
+@dataclass(frozen=True, kw_only=True)
+class PlanTurnTask(JsonLineRecord):
+    """
+    The plan turn of an oracle conversation for a model to write: the conversation up to
+    it, and what judges the plan.
+    """
+
+    prompt: str
+    """
+    The chat with the instruction and the queries and answers of the oracle, ending
+    where the plan turn begins.
+    """
+
+    world_graph: WorldGraph
+    """
+    The world as the map shows it.
+    """
+
+    drawn_instruction: DrawnInstruction
+    """
+    The instruction with the state it starts in, its goal and its shortest plan.
+    """
+
+    allowed_identifiers: frozenset[str]
+    """
+    The identifiers the plan may name after the queries of the oracle.
+    """
+
+    @classmethod
+    def from_episode(
+        cls,
+        *,
+        episode: TaskBundle,
+        query_signature: QuerySignature = QuerySignature.FILTERS,
+        response_format: WorldResponseFormat = WorldResponseFormat.COMPACT_ROOM_LINES,
+    ) -> Self:
+        """
+        :param episode: The episode whose oracle conversation ends in the plan turn.
+        :param query_signature: The arguments the world query tool takes.
+        :param response_format: How the answers of the world query tool look.
+        :return: The plan turn of the oracle conversation, rewritten in the variant.
+        """
+        conversation = OracleTrajectoryBuilder(
+            world_graph=episode.world_graph,
+            query_signature=query_signature,
+            response_format=response_format,
+        ).build_conversation(drawn_instruction=episode.drawn_instruction)
+        return cls(
+            prompt=MultiTurnChatFormatter().render_prompt(
+                instruction=conversation.instruction,
+                robot_location=conversation.robot_location,
+                exchanges=conversation.exchanges,
+            ),
+            world_graph=episode.world_graph,
+            drawn_instruction=episode.drawn_instruction,
+            allowed_identifiers=episode.shown_identifiers(queries=conversation.queries),
+        )
+
+    def score_plan_text(self, *, text: str, scorer: PlanRewardScorer) -> float:
+        """
+        :param text: What a model wrote as the plan turn.
+        :param scorer: Turns the verification of the plan into a reward.
+        :return: The reward of the plan, run on the truth of the world, with the
+            queries of the oracle as the budget.
+        """
+        return scorer.score_plan(
+            report=PlanVerifier(world_graph=self.world_graph).verify_plan(
+                plan_text=text.strip(),
+                goal=self.drawn_instruction.goal,
+                state=self.drawn_instruction.state,
+                allowed_identifiers=self.allowed_identifiers,
+            ),
+            optimal_step_count=len(self.drawn_instruction.plan.steps),
+            query_count=0,
+            query_budget=0,
+        )
+
+
+@dataclass(kw_only=True)
+class PlanTurnReward:
+    """
+    Rewards the plans a model writes for plan turns.
+    """
+
+    tasks: Sequence[PlanTurnTask]
+    """
+    The plan turns, in the order of their task index.
+    """
+
+    scorer: PlanRewardScorer = field(default_factory=PlanRewardScorer)
+    """
+    Turns the verification of a plan into a reward.
+    """
+
+    def score_completions(
+        self,
+        *,
+        completions: Sequence[str],
+        task_index: Sequence[int],
+        **trainer_inputs: Any,
+    ) -> list[float]:
+        """
+        :param completions: The plans the model wrote.
+        :param task_index: The task each plan was written for.
+        :param trainer_inputs: The other inputs a trainer passes, which do not count.
+        :return: The reward of each plan.
+        """
+        return [
+            self.tasks[index].score_plan_text(text=completion, scorer=self.scorer)
+            for completion, index in zip(completions, task_index, strict=True)
+        ]
 
 
 # %% training mix
@@ -252,4 +372,74 @@ class TrainingChatCommandLine(CommandLineSettings):
         TrainingChat.write_json_lines(path=settings.output_path, records=chats)
         logging.getLogger(__name__).info(
             "Wrote %s chats into %s.", len(chats), settings.output_path
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class PlanTurnTaskCommandLine(CommandLineSettings):
+    """
+    Write the plan turns of reinforcement learning in one variant of the world query
+    tool.
+    """
+
+    dataset_directory: Path
+    """
+    The directory the plan dataset was exported to.
+    """
+
+    output_path: Path
+    """
+    The file the tasks go into, one per line.
+    """
+
+    first_episode: int = 500
+    """
+    The first episode of the training split to use, after those of fine-tuning.
+    """
+
+    episode_count: int = 1000
+    """
+    How many episodes to use.
+    """
+
+    query_signature: QuerySignature = QuerySignature.FILTERS
+    """
+    The arguments the world query tool takes in the conversations.
+    """
+
+    response_format: WorldResponseFormat = WorldResponseFormat.COMPACT_ROOM_LINES
+    """
+    How the answers of the world query tool look in the conversations.
+    """
+
+    @classmethod
+    def run(cls) -> None:
+        """
+        Read the settings from the command line and write the tasks.
+
+        :raises TooFewEpisodes: If the training split holds fewer episodes than asked
+            for.
+        """
+        logging.basicConfig(level=logging.INFO)
+        settings = cls.from_command_line(arguments=sys.argv[1:])
+        episodes = TaskBundle.read_json_lines(
+            path=settings.dataset_directory
+            / f"{DatasetSplit.TRAIN}{DatasetFileName.EPISODE_SUFFIX}"
+        )
+        last_episode = settings.first_episode + settings.episode_count
+        if len(episodes) < last_episode:
+            raise TooFewEpisodes(
+                needed_count=last_episode, available_count=len(episodes)
+            )
+        tasks = [
+            PlanTurnTask.from_episode(
+                episode=episode,
+                query_signature=settings.query_signature,
+                response_format=settings.response_format,
+            )
+            for episode in episodes[settings.first_episode : last_episode]
+        ]
+        PlanTurnTask.write_json_lines(path=settings.output_path, records=tasks)
+        logging.getLogger(__name__).info(
+            "Wrote %s tasks into %s.", len(tasks), settings.output_path
         )

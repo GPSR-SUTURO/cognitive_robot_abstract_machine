@@ -143,6 +143,20 @@ HIP_VISIBLE_DEVICES=0 ~/.envs/unsloth/bin/python -m cramspeech.plan_training.sft
     --chat-path chats.jsonl --run-directory runs/compact_room_lines
 ```
 
+Reinforcement learning then improves the plan turn of the fine-tuned model with Dr. GRPO. The
+model writes eight plans after the queries and answers of the oracle, and each plan is rewarded
+by running it on the truth of the world:
+
+```bash
+# 4. The plan turns of training episodes 500 to 1499, in the variant of the fine-tuning.
+gpsr-plan-turn-tasks --dataset-directory data/gpsr_planner_dataset --output-path plan_turns.jsonl
+
+# 5. Dr. GRPO for 200 steps from the fine-tuned adapter, then GGUF.
+HIP_VISIBLE_DEVICES=0 ~/.envs/unsloth/bin/python -m cramspeech.plan_training.rl \
+    --task-path plan_turns.jsonl --adapter-directory runs/compact_room_lines/lora_adapter \
+    --run-directory runs/compact_room_lines_grpo
+```
+
 - `--query-signature` and `--response-format` of `gpsr-training-chats` choose the variant of the
   world query tool. `PlanModel` and `gpsr-evaluate` must get the same.
 - The model learns only the assistant turns: the instruction, the tool answers and the general

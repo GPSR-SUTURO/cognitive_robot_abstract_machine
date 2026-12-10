@@ -29,10 +29,18 @@ class LanguageModelWritingTurns:
     The prompt of each :meth:`create_completion` call, in call order.
     """
 
-    def create_completion(self, *, prompt: str, **settings: Any) -> dict[str, Any]:
+    temperatures: list[float] = field(default_factory=list)
+    """
+    The sampling temperature of each :meth:`create_completion` call, in call order.
+    """
+
+    def create_completion(
+        self, *, prompt: str, temperature: float, **settings: Any
+    ) -> dict[str, Any]:
         """
         :return: The next turn as the one choice of a completion, in the shape
             llama.cpp returns it.
         """
         self.prompts.append(prompt)
+        self.temperatures.append(temperature)
         return {CompletionKey.CHOICES: [{CompletionKey.TEXT: self.turns.pop(0)}]}

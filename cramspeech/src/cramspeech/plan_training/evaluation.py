@@ -38,11 +38,7 @@ from cramspeech.plan_dataset.planning import (
     UnreadablePlan,
     VerificationReport,
 )
-from cramspeech.plan_dataset.world import (
-    QuerySignature,
-    WorldQueryEngine,
-    WorldResponseFormat,
-)
+from cramspeech.plan_dataset.world import QuerySignature, WorldResponseFormat
 from cramspeech.plan_training.command_line import CommandLineSettings
 
 
@@ -191,24 +187,11 @@ class InteractiveEpisodeEvaluator:
         if isinstance(conversation, PlanLanguageError):
             return UnreadablePlan(error=conversation)
         drawn_instruction = episode.drawn_instruction
-        world_graph = episode.world_graph
-        engine = WorldQueryEngine(
-            world_graph=world_graph,
-            open_containers=drawn_instruction.state.open_containers,
-            revealed_location_identifiers={drawn_instruction.state.robot_location},
-        )
-        for query in conversation.queries:
-            engine.execute_query(query=query)
-        hidden_locations = (
-            world_graph.rooms_by_identifier.keys()
-            | world_graph.places_by_identifier.keys()
-        ) - engine.revealed_location_identifiers
-        return PlanVerifier(world_graph=world_graph).verify_plan(
+        return PlanVerifier(world_graph=episode.world_graph).verify_plan(
             plan_text=conversation.plan_turn.plan.to_python_text(),
             goal=drawn_instruction.goal,
             state=drawn_instruction.state,
-            allowed_identifiers=drawn_instruction.allowed_identifiers
-            - hidden_locations,
+            allowed_identifiers=episode.shown_identifiers(queries=conversation.queries),
         )
 
 

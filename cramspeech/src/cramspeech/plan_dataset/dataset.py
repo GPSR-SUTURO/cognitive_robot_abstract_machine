@@ -931,6 +931,27 @@ class TaskBundle:
     The queries of the oracle, their answers and the plan.
     """
 
+    def shown_identifiers(self, *, queries: Sequence[WorldLookup]) -> frozenset[str]:
+        """
+        :param queries: The queries of a planner, in order.
+        :return: The identifiers a plan may name after them: those of the drawn
+            instruction, without the rooms and places that no answer showed and the
+            robot does not stand at.
+        """
+        state = self.drawn_instruction.state
+        engine = WorldQueryEngine(
+            world_graph=self.world_graph,
+            open_containers=state.open_containers,
+            revealed_location_identifiers={state.robot_location},
+        )
+        for query in queries:
+            engine.execute_query(query=query)
+        hidden_locations = (
+            self.world_graph.rooms_by_identifier.keys()
+            | self.world_graph.places_by_identifier.keys()
+        ) - engine.revealed_location_identifiers
+        return self.drawn_instruction.allowed_identifiers - hidden_locations
+
     def to_json_line(self) -> str:
         """
         :return: The episode as one line of JSON, the same bytes for an equal episode.
