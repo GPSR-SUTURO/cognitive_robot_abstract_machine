@@ -5,17 +5,26 @@ and how many general questions it still answers.
 
 from __future__ import annotations
 
+import json
+import logging
 import re
+import sys
+import time
+from collections import Counter
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from statistics import fmean
 
 import yaml
+from krrood.adapters.json_serializer import to_json
 from krrood.patterns.path_enumeration import PathEnumeration
 from typing_extensions import Sequence
 
+from cramspeech.inference.plan_model import PlanModel
 from cramspeech.plan_dataset.dataset import (
+    DatasetFileName,
+    DatasetSplit,
     InstructionPlanner,
     PlanningConversation,
     QuestionAnswerer,
@@ -29,7 +38,12 @@ from cramspeech.plan_dataset.planning import (
     UnreadablePlan,
     VerificationReport,
 )
-from cramspeech.plan_dataset.world import WorldQueryEngine
+from cramspeech.plan_dataset.world import (
+    QuerySignature,
+    WorldQueryEngine,
+    WorldResponseFormat,
+)
+from cramspeech.plan_training.command_line import CommandLineSettings
 
 
 # %% episodes
@@ -47,6 +61,11 @@ class EpisodeEvaluation:
     reward: float
     """
     The reward of the plan.
+    """
+
+    conversation: PlanningConversation | PlanLanguageError
+    """
+    What the planner wrote, or why a turn was no tool call and no plan.
     """
 
     query_count: int
@@ -138,12 +157,12 @@ class InteractiveEpisodeEvaluator:
             robot_location=drawn_instruction.state.robot_location,
             open_containers=drawn_instruction.state.open_containers,
         )
+        report = self.verify_conversation(episode=episode, conversation=conversation)
         query_count = (
             0
             if isinstance(conversation, PlanLanguageError)
             else len(conversation.queries)
         )
-        report = self.verify_conversation(episode=episode, conversation=conversation)
         return EpisodeEvaluation(
             report=report,
             reward=self.reward_scorer.score_plan(
@@ -153,6 +172,7 @@ class InteractiveEpisodeEvaluator:
                 query_budget=len(episode.conversation.queries),
             ),
             query_count=query_count,
+            conversation=conversation,
         )
 
     @staticmethod
@@ -288,4 +308,158 @@ class GeneralQuestionSuite:
                 answer=answerer.answer_question(question=question.question)
             )
             for question in self.questions
+        )
+
+
+# %% command line
+@dataclass(frozen=True, kw_only=True)
+class ModelEvaluationResult:
+    """
+    How a GGUF model did on the episodes of a split and on the general questions.
+    """
+
+    settings: EvaluationCommandLine
+    """
+    What was evaluated.
+    """
+
+    goal_success_share: float
+    """
+    The share of episodes whose plan reaches every goal.
+    """
+
+    mean_reward: float
+    """
+    The reward of a plan on average.
+    """
+
+    mean_query_count: float
+    """
+    The queries of an episode on average.
+    """
+
+    mean_token_count: float
+    """
+    The tokens of a finished conversation on average.
+    """
+
+    report_counts: dict[str, int]
+    """
+    How many plans ended with each kind of verification report, by its class name.
+    """
+
+    seconds_per_episode: float
+    """
+    The planning time of an episode on average.
+    """
+
+    general_question_share: float
+    """
+    The share of general questions the model answers right.
+    """
+
+
+@dataclass(frozen=True, kw_only=True)
+class EvaluationCommandLine(CommandLineSettings):
+    """
+    Evaluate a GGUF plan model on a split of the plan dataset and on general questions.
+    """
+
+    dataset_directory: Path
+    """
+    The directory the plan dataset was exported to.
+    """
+
+    model_path: Path
+    """
+    The GGUF file of the model.
+    """
+
+    output_path: Path
+    """
+    The JSON file the result goes into.
+    """
+
+    split: DatasetSplit = DatasetSplit.BENCHMARK
+    """
+    The split whose episodes the model plans.
+    """
+
+    query_signature: QuerySignature = QuerySignature.FILTERS
+    """
+    The arguments the world query tool takes, as the model was trained on them.
+    """
+
+    response_format: WorldResponseFormat = WorldResponseFormat.COMPACT_ROOM_LINES
+    """
+    How the answers of the world query tool look, as the model was trained on them.
+    """
+
+    @classmethod
+    def run(cls) -> None:
+        """
+        Read the settings from the command line, evaluate the model and write the
+        result.
+        """
+        logging.basicConfig(level=logging.INFO)
+        settings = cls.from_command_line(arguments=sys.argv[1:])
+        result = settings.evaluate_model()
+        settings.output_path.write_text(
+            json.dumps(to_json(result), indent=2) + "\n", encoding="utf-8"
+        )
+        logging.getLogger(__name__).info(
+            "Goal success %.3f, mean reward %.3f, general questions %.3f, written to %s.",
+            result.goal_success_share,
+            result.mean_reward,
+            result.general_question_share,
+            settings.output_path,
+        )
+
+    def evaluate_model(self) -> ModelEvaluationResult:
+        """
+        :return: How the model did on the split and on :class:`GeneralQuestionSuite`.
+        """
+        plan_model = PlanModel(
+            model_path=self.model_path,
+            query_signature=self.query_signature,
+            response_format=self.response_format,
+        )
+        episodes = TaskBundle.read_json_lines(
+            path=self.dataset_directory
+            / f"{self.split}{DatasetFileName.EPISODE_SUFFIX}"
+        )
+        started_at = time.monotonic()
+        summary = InteractiveEpisodeEvaluator(planner=plan_model).evaluate_episodes(
+            episodes=episodes
+        )
+        planning_seconds = time.monotonic() - started_at
+        token_counts = [
+            len(
+                plan_model.language_model.tokenize(
+                    plan_model.formatter.render_conversation(
+                        conversation=evaluation.conversation
+                    ).encode(),
+                    add_bos=False,
+                    special=True,
+                )
+            )
+            for evaluation in summary.episode_evaluations
+            if isinstance(evaluation.conversation, PlanningConversation)
+        ]
+        return ModelEvaluationResult(
+            settings=self,
+            goal_success_share=summary.goal_success_share,
+            mean_reward=summary.mean_reward,
+            mean_query_count=summary.mean_query_count,
+            mean_token_count=fmean(token_counts) if token_counts else 0.0,
+            report_counts=dict(
+                Counter(
+                    type(evaluation.report).__name__
+                    for evaluation in summary.episode_evaluations
+                )
+            ),
+            seconds_per_episode=planning_seconds / len(episodes),
+            general_question_share=GeneralQuestionSuite.from_resource().measure_correct_share(
+                answerer=plan_model
+            ),
         )

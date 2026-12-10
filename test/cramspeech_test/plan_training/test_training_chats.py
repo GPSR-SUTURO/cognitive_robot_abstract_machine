@@ -1,0 +1,126 @@
+"""
+The chats a plan model is fine-tuned on.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from cramspeech.plan_dataset.commands import CommandCatalog
+from cramspeech.plan_dataset.dataset import (
+    DatasetSplit,
+    EpisodeGenerator,
+    MultiTurnChatFormatter,
+    OracleTrajectoryBuilder,
+    TaskBundle,
+)
+from cramspeech.plan_dataset.world import (
+    QuerySignature,
+    WorldGraph,
+    WorldResponseFormat,
+)
+from cramspeech.plan_training.exceptions import TooFewGeneralChats
+from cramspeech.plan_training.training_chats import (
+    GeneralChat,
+    TrainingChat,
+    TrainingChatMix,
+)
+
+
+# %% mix
+@pytest.fixture
+def episodes(catalog: CommandCatalog, command_world: WorldGraph) -> list[TaskBundle]:
+    """
+    :return: Two episodes in the command world.
+    """
+    return EpisodeGenerator(catalog=catalog, seed=0).generate_split(
+        split=DatasetSplit.TRAIN, world_graphs=[command_world], episode_count=2
+    )
+
+
+@pytest.fixture
+def general_chats() -> list[GeneralChat]:
+    """
+    :return: Two questions with their answers.
+    """
+    return [
+        GeneralChat(question="What is the capital of France?", answer="Paris."),
+        GeneralChat(question="How many legs does a spider have?", answer="Eight."),
+    ]
+
+
+def test_mix_holds_the_episodes_in_its_variant_and_its_share_of_chats(
+    episodes: list[TaskBundle], general_chats: list[GeneralChat]
+) -> None:
+    """
+    Each episode is rewritten by the oracle in the variant of the mix, and the general
+    chats make up their share of all chats.
+    """
+    mix = TrainingChatMix(
+        episodes=episodes,
+        general_chats=general_chats,
+        general_chat_share=1 / 3,
+        query_signature=QuerySignature.QUERY_AND_LOCATION,
+        response_format=WorldResponseFormat.BULLET_LIST,
+    )
+    formatter = MultiTurnChatFormatter()
+
+    texts = ["".join(part.text for part in chat.parts) for chat in mix.render_chats()]
+
+    assert texts == [
+        *(
+            formatter.render_conversation(
+                conversation=OracleTrajectoryBuilder(
+                    world_graph=episode.world_graph,
+                    query_signature=QuerySignature.QUERY_AND_LOCATION,
+                    response_format=WorldResponseFormat.BULLET_LIST,
+                ).build_conversation(drawn_instruction=episode.drawn_instruction)
+            )
+            for episode in episodes
+        ),
+        "".join(
+            part.text
+            for part in formatter.render_parts(messages=general_chats[0].messages)
+        ),
+    ]
+
+
+def test_training_chats_read_back_to_themselves(
+    episodes: list[TaskBundle], general_chats: list[GeneralChat], tmp_path: Path
+) -> None:
+    """
+    The file of training chats holds every part with whether it is learned.
+    """
+    chats = TrainingChatMix(
+        episodes=episodes, general_chats=general_chats, general_chat_share=0.5
+    ).render_chats()
+    path = tmp_path / "chats.jsonl"
+
+    TrainingChat.write_json_lines(path=path, records=chats)
+
+    assert TrainingChat.read_json_lines(path=path) == chats
+
+
+def test_general_chat_learns_only_the_answer(general_chats: list[GeneralChat]) -> None:
+    """
+    The model learns the answer of the base model, not the question.
+    """
+    parts = MultiTurnChatFormatter().render_parts(messages=general_chats[0].messages)
+
+    assert [part.text for part in parts if part.is_learned] == ["Paris.<|im_end|>"]
+
+
+def test_mix_short_of_general_chats_raises(
+    episodes: list[TaskBundle], general_chats: list[GeneralChat]
+) -> None:
+    """
+    A share that needs more general chats than given is refused.
+    """
+    mix = TrainingChatMix(
+        episodes=episodes, general_chats=general_chats, general_chat_share=0.75
+    )
+
+    with pytest.raises(TooFewGeneralChats):
+        mix.render_chats()

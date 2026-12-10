@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import re
 from abc import ABC, abstractmethod
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
@@ -41,10 +41,12 @@ from cramspeech.plan_dataset.plan_language import (
     PlanStep,
 )
 from cramspeech.plan_dataset.world import (
-    PlaceCapability,
+    QuerySignature,
     WorldGraph,
+    WorldLookup,
     WorldQuery,
     WorldQueryEngine,
+    WorldResponseFormat,
 )
 
 
@@ -151,7 +153,7 @@ class ToolName(StrEnum):
 
     QUERY_WORLD = "query_world"
     """
-    Asks for the places of the world that pass the filters of a :class:`WorldQuery`.
+    Asks for the places of the world that a :class:`WorldLookup` selects.
     """
 
 
@@ -223,10 +225,17 @@ class AssistantTurn(ABC):
 
     @classmethod
     @abstractmethod
-    def read_body(cls, *, body: str, reasoning: str | None) -> Self | PlanLanguageError:
+    def read_body(
+        cls,
+        *,
+        body: str,
+        reasoning: str | None,
+        lookup_type: type[WorldLookup],
+    ) -> Self | PlanLanguageError:
         """
         :param body: The tool calls or the plan of a turn, without the reasoning.
         :param reasoning: The reasoning in front of the body, if any.
+        :param lookup_type: The arguments a call of the world query tool takes.
         :return: The turn, or why the body is not one.
         """
 
@@ -261,11 +270,16 @@ class AssistantTurn(ABC):
 
     @classmethod
     def read_text(
-        cls, *, text: str, reasoning_format: ReasoningFormat = ReasoningFormat.NONE
+        cls,
+        *,
+        text: str,
+        reasoning_format: ReasoningFormat = ReasoningFormat.NONE,
+        lookup_type: type[WorldLookup] = WorldQuery,
     ) -> AssistantTurn | PlanLanguageError:
         """
         :param text: One turn as the model wrote it.
         :param reasoning_format: Whether the text may begin with reasoning.
+        :param lookup_type: The arguments a call of the world query tool takes.
         :return: The turn, or why the text is not one.
         """
         reasoning, body = None, text
@@ -274,8 +288,12 @@ class AssistantTurn(ABC):
             reasoning = thought[TurnTextPart.REASONING]
             body = thought[TurnTextPart.BODY]
         if body.startswith(ChatMarkup.TOOL_CALL_START):
-            return QueryTurn.read_body(body=body, reasoning=reasoning)
-        return PlanTurn.read_body(body=body, reasoning=reasoning)
+            return QueryTurn.read_body(
+                body=body, reasoning=reasoning, lookup_type=lookup_type
+            )
+        return PlanTurn.read_body(
+            body=body, reasoning=reasoning, lookup_type=lookup_type
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -284,7 +302,7 @@ class QueryTurn(AssistantTurn):
     A turn that calls the world query tool, once per query.
     """
 
-    queries: tuple[WorldQuery, ...]
+    queries: tuple[WorldLookup, ...]
     """
     The queries in the order the model asks them.
     """
@@ -293,11 +311,11 @@ class QueryTurn(AssistantTurn):
         return "\n".join(self.render_tool_call(query=query) for query in self.queries)
 
     @staticmethod
-    def render_tool_call(*, query: WorldQuery) -> str:
+    def render_tool_call(*, query: WorldLookup) -> str:
         """
         :param query: A query of the turn.
-        :return: The call of the world query tool with the filters the query sets, as
-            the chat template of Qwen writes it.
+        :return: The call of the world query tool with the arguments the query sets,
+            as the chat template of Qwen writes it.
         """
         arguments = {
             name: value for name, value in asdict(query).items() if value is not None
@@ -338,7 +356,13 @@ class QueryTurn(AssistantTurn):
         )
 
     @classmethod
-    def read_body(cls, *, body: str, reasoning: str | None) -> Self | PlanLanguageError:
+    def read_body(
+        cls,
+        *,
+        body: str,
+        reasoning: str | None,
+        lookup_type: type[WorldLookup],
+    ) -> Self | PlanLanguageError:
         lines = body.split("\n")
         if (
             len(lines) % 3
@@ -346,17 +370,22 @@ class QueryTurn(AssistantTurn):
             or any(line != ChatMarkup.TOOL_CALL_END for line in lines[2::3])
         ):
             return MalformedToolCall(tool_call_text=body)
-        queries = [cls.read_call(line=line) for line in lines[1::3]]
+        queries = [
+            cls.read_call(line=line, lookup_type=lookup_type) for line in lines[1::3]
+        ]
         if None in queries:
             return MalformedToolCall(tool_call_text=body)
         return cls(reasoning=reasoning, queries=tuple(queries))
 
     @classmethod
-    def read_call(cls, *, line: str) -> WorldQuery | None:
+    def read_call(
+        cls, *, line: str, lookup_type: type[WorldLookup]
+    ) -> WorldLookup | None:
         """
         :param line: The JSON line of one tool call.
+        :param lookup_type: The arguments a call of the world query tool takes.
         :return: The query it asks, or none if it is no call of the world query tool
-            with distinct filters of :class:`WorldQuery`.
+            with distinct arguments that make a lookup of that type.
         """
         call = cls.call_pattern.fullmatch(line)
         if call is None:
@@ -370,16 +399,9 @@ class QueryTurn(AssistantTurn):
             )
             for match in matches
         }
-        if len(arguments) != len(matches) or not arguments.keys() <= {
-            query_field.name for query_field in fields(WorldQuery)
-        }:
+        if len(arguments) != len(matches):
             return None
-        query = WorldQuery(**arguments)
-        if query.capability is None:
-            return query
-        if query.capability not in PlaceCapability:
-            return None
-        return replace(query, capability=PlaceCapability(query.capability))
+        return lookup_type.from_arguments(arguments=arguments)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -397,7 +419,13 @@ class PlanTurn(AssistantTurn):
         return self.plan.to_python_text()
 
     @classmethod
-    def read_body(cls, *, body: str, reasoning: str | None) -> Self | PlanLanguageError:
+    def read_body(
+        cls,
+        *,
+        body: str,
+        reasoning: str | None,
+        lookup_type: type[WorldLookup],
+    ) -> Self | PlanLanguageError:
         plan = InstructionPlan.read_python_text(text=body)
         if isinstance(plan, PlanLanguageError):
             return plan
@@ -450,7 +478,7 @@ class PlanningConversation:
     """
 
     @property
-    def queries(self) -> tuple[WorldQuery, ...]:
+    def queries(self) -> tuple[WorldLookup, ...]:
         """
         Every query of the conversation, in the order the model asks them.
         """
@@ -513,6 +541,24 @@ class ChatMessage:
     """
 
 
+@dataclass(frozen=True, kw_only=True)
+class ChatTextPart:
+    """
+    A piece of the text of a chat, and whether a model learns to write it.
+    """
+
+    text: str
+    """
+    The piece of text.
+    """
+
+    is_learned: bool
+    """
+    Whether the piece is written by the assistant, so that training counts its tokens
+    in the loss.
+    """
+
+
 @dataclass(kw_only=True)
 class MultiTurnChatFormatter:
     """
@@ -535,15 +581,12 @@ class MultiTurnChatFormatter:
         :return: The prompt of :meth:`render_prompt` followed by the plan turn and its
             end tag and a line feed.
         """
-        prompt = self.render_prompt(
-            instruction=conversation.instruction,
-            robot_location=conversation.robot_location,
-            exchanges=conversation.exchanges,
+        return "".join(
+            part.text
+            for part in self.render_parts(
+                messages=self.conversation_messages(conversation=conversation)
+            )
         )
-        plan_text = conversation.plan_turn.render_text(
-            reasoning_format=self.reasoning_format
-        )
-        return f"{prompt}{plan_text}{ChatMarkup.MESSAGE_END}\n"
 
     def render_prompt(
         self,
@@ -557,9 +600,62 @@ class MultiTurnChatFormatter:
         :param robot_location: The room or place the robot stands at.
         :param exchanges: The queries so far and their answers.
         :return: Every message so far, each closed by its end tag and a line feed, and
-            the opening of the next assistant turn. The first user message names where
-            the robot stands, and the answers to the calls of one turn share one user
-            message.
+            the opening of the next assistant turn.
+        """
+        return self.render_chat_prompt(
+            messages=self.prompt_messages(
+                instruction=instruction,
+                robot_location=robot_location,
+                exchanges=exchanges,
+            )
+        )
+
+    def render_chat_prompt(self, *, messages: Sequence[ChatMessage]) -> str:
+        """
+        :param messages: The messages so far, without the system message.
+        :return: The text of :meth:`render_parts` and the opening of the next assistant
+            turn.
+        """
+        return (
+            "".join(part.text for part in self.render_parts(messages=messages))
+            + f"{ChatMarkup.MESSAGE_START}{ChatRole.ASSISTANT}\n"
+        )
+
+    def conversation_messages(
+        self, *, conversation: PlanningConversation
+    ) -> list[ChatMessage]:
+        """
+        :param conversation: A conversation.
+        :return: The messages of :meth:`prompt_messages` and the plan turn.
+        """
+        return [
+            *self.prompt_messages(
+                instruction=conversation.instruction,
+                robot_location=conversation.robot_location,
+                exchanges=conversation.exchanges,
+            ),
+            ChatMessage(
+                role=ChatRole.ASSISTANT,
+                text=conversation.plan_turn.render_text(
+                    reasoning_format=self.reasoning_format
+                ),
+            ),
+        ]
+
+    def prompt_messages(
+        self,
+        *,
+        instruction: str,
+        robot_location: str,
+        exchanges: tuple[QueryExchange, ...],
+    ) -> list[ChatMessage]:
+        """
+        :param instruction: What the operator says.
+        :param robot_location: The room or place the robot stands at.
+        :param exchanges: The queries so far and their answers.
+        :return: The user message that names where the robot stands and the
+            instruction, then each turn of queries and one user message with the
+            answers to its calls.
         """
         messages = [
             ChatMessage(
@@ -586,27 +682,35 @@ class MultiTurnChatFormatter:
                     ),
                 )
             )
-        return self.render_chat_prompt(messages=messages)
+        return messages
 
-    def render_chat_prompt(self, *, messages: Sequence[ChatMessage]) -> str:
+    def render_parts(self, *, messages: Sequence[ChatMessage]) -> list[ChatTextPart]:
         """
-        :param messages: The messages so far, without the system message.
-        :return: The system message, if any, and the messages, each closed by its end
-            tag and a line feed, and the opening of the next assistant turn.
+        :param messages: Messages of a chat, without the system message.
+        :return: The system message, if any, and the messages, each opened by its tag
+            and role and closed by its end tag and a line feed. Only the text and the
+            end tag of an assistant message are learned.
         """
         system_messages = (
             ()
             if self.system_prompt is None
             else (ChatMessage(role=ChatRole.SYSTEM, text=self.system_prompt),)
         )
-        return (
-            "".join(
-                f"{ChatMarkup.MESSAGE_START}{message.role}\n{message.text}"
-                f"{ChatMarkup.MESSAGE_END}\n"
-                for message in (*system_messages, *messages)
+        return [
+            part
+            for message in (*system_messages, *messages)
+            for part in (
+                ChatTextPart(
+                    text=f"{ChatMarkup.MESSAGE_START}{message.role}\n",
+                    is_learned=False,
+                ),
+                ChatTextPart(
+                    text=f"{message.text}{ChatMarkup.MESSAGE_END}",
+                    is_learned=message.role is ChatRole.ASSISTANT,
+                ),
+                ChatTextPart(text="\n", is_learned=False),
             )
-            + f"{ChatMarkup.MESSAGE_START}{ChatRole.ASSISTANT}\n"
-        )
+        ]
 
 
 # %% oracle
@@ -622,6 +726,16 @@ class OracleTrajectoryBuilder:
     The world as the map of the episode shows it.
     """
 
+    query_signature: QuerySignature = QuerySignature.FILTERS
+    """
+    The arguments the world query tool takes.
+    """
+
+    response_format: WorldResponseFormat = WorldResponseFormat.COMPACT_ROOM_LINES
+    """
+    How the answers of the world query tool look.
+    """
+
     def build_conversation(
         self, *, drawn_instruction: DrawnInstruction
     ) -> PlanningConversation:
@@ -634,6 +748,7 @@ class OracleTrajectoryBuilder:
         engine = WorldQueryEngine(
             world_graph=self.world_graph,
             open_containers=drawn_instruction.state.open_containers,
+            response_formatter=self.response_format.formatter,
             revealed_location_identifiers={robot_location},
         )
         steps = drawn_instruction.plan.steps
@@ -676,7 +791,7 @@ class OracleTrajectoryBuilder:
         engine: WorldQueryEngine,
         location: str,
         later_steps: tuple[PlanStep, ...],
-    ) -> WorldQuery:
+    ) -> WorldLookup:
         """
         :param engine: The query tool of the conversation.
         :param location: A room or place that no answer has named yet.
@@ -701,27 +816,32 @@ class OracleTrajectoryBuilder:
 
     def candidate_queries(
         self, *, location: str, later_steps: tuple[PlanStep, ...]
-    ) -> list[WorldQuery]:
+    ) -> list[WorldLookup]:
         """
         :param location: A room or place to reveal.
         :param later_steps: The steps after the one that names the location.
         :return: The object the plan looks for or takes there, then the words for the
             location from its type to its identifier, which always reveals it.
         """
+        lookup_type = self.query_signature.lookup_type
         queries = []
         object_word = self.searched_object_word(later_steps=later_steps)
         if object_word is not None:
-            queries.append(WorldQuery(object_name=object_word))
+            queries.append(lookup_type.from_object_word(word=object_word))
         if location in self.world_graph.rooms_by_identifier:
             room = self.world_graph.rooms_by_identifier[location]
-            return [*queries, WorldQuery(room=room.kind), WorldQuery(room=location)]
+            return [
+                *queries,
+                lookup_type.from_room_word(word=room.kind),
+                lookup_type.from_room_word(word=location),
+            ]
         place = self.world_graph.places_by_identifier[location]
         room = self.world_graph.rooms_by_identifier[place.room_identifier]
         return [
             *queries,
-            WorldQuery(place=place.label),
-            WorldQuery(room=room.kind, place=place.label),
-            WorldQuery(place=location),
+            lookup_type.from_place_words(place_word=place.label),
+            lookup_type.from_place_words(place_word=place.label, room_word=room.kind),
+            lookup_type.from_place_words(place_word=location),
         ]
 
     def searched_object_word(self, *, later_steps: tuple[PlanStep, ...]) -> str | None:

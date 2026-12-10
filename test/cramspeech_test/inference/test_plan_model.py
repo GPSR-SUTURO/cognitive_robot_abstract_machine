@@ -20,14 +20,17 @@ from cramspeech.plan_dataset.dataset import (
 from cramspeech.plan_dataset.exceptions import MalformedPlanStatement
 from cramspeech.plan_dataset.plan_language import InstructionPlan
 from cramspeech.plan_dataset.world import (
+    LocatedSearch,
     ObjectNode,
     PlaceCapability,
     PlaceNode,
+    QuerySignature,
     RoomKind,
     RoomNode,
     WorldGraph,
     WorldQuery,
     WorldQueryEngine,
+    WorldResponseFormat,
 )
 
 from ..dataset.language_model_stand_ins import LanguageModelWritingTurns
@@ -95,6 +98,43 @@ def test_model_queries_the_world_and_then_plans(kitchen: WorldGraph) -> None:
     )
     assert language_model.prompts[1] == MultiTurnChatFormatter().render_prompt(
         instruction="Take the apple.", robot_location="kitchen_1", exchanges=(exchange,)
+    )
+
+
+def test_model_searches_in_the_variant_it_was_trained_on(kitchen: WorldGraph) -> None:
+    """
+    The model reads a call with a word and gets the answer in its answer format.
+    """
+    query = LocatedSearch(query="apple", location="kitchen")
+    query_turn = QueryTurn(queries=(query,))
+    plan_turn = PlanTurn(
+        plan=InstructionPlan.from_python_text(text='navigate(location="table_1")')
+    )
+    plan_model = PlanModel(
+        model_path=Path("plan_model.gguf"),
+        query_signature=QuerySignature.QUERY_AND_LOCATION,
+        response_format=WorldResponseFormat.JSON,
+    )
+    plan_model.language_model = LanguageModelWritingTurns(
+        turns=[query_turn.render_text(), plan_turn.render_text()]
+    )
+
+    conversation = plan_model.plan_instruction(
+        instruction="Go to the apple.", world_graph=kitchen, robot_location="kitchen_1"
+    )
+
+    assert conversation.exchanges == (
+        QueryExchange(
+            turn=query_turn,
+            responses=(
+                WorldQueryEngine(
+                    world_graph=kitchen,
+                    response_formatter=WorldResponseFormat.JSON.formatter,
+                )
+                .execute_query(query=query)
+                .text,
+            ),
+        ),
     )
 
 

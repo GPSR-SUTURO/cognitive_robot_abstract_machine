@@ -121,6 +121,38 @@ print(GeneralQuestionSuite.from_resource().measure_correct_share(answerer=plan_m
 
 - A plan may name a room or place only where the robot stands or after an answer showed it.
 - A plan may make as many queries as the oracle conversation of its episode without losing reward.
+- `gpsr-evaluate` does the same for a GGUF file and writes the result as JSON. Give it the
+  `--query-signature` and `--response-format` the model was trained with.
+
+## Training
+
+Fine-tuning takes three steps. The first two run in the workspace environment, the last in an
+environment with [Unsloth](https://github.com/unslothai/unsloth):
+
+```bash
+# 1. The unchanged base model asks and answers general questions, 150 by default.
+gpsr-general-chat --model-path qwen2.5-3b-instruct-q4_k_m.gguf --output-path general_chats.jsonl
+
+# 2. The oracle conversations of the first 500 training episodes plus 15% general chats.
+gpsr-training-chats --dataset-directory data/gpsr_planner_dataset \
+    --general-chat-path general_chats.jsonl --output-path chats.jsonl
+
+# 3. QLoRA for 200 steps, then GGUF.
+export PYTHONPATH=$PWD/krrood/krrood-core/src:$PWD/krrood/krrood-eql/src:$PWD/krrood/krrood-serialization/src:$PWD/krrood/krrood-rustworkx-utils/src:$PWD/cramspeech/src
+HIP_VISIBLE_DEVICES=0 ~/.envs/unsloth/bin/python -m cramspeech.plan_training.sft \
+    --chat-path chats.jsonl --run-directory runs/compact_room_lines
+```
+
+- `--query-signature` and `--response-format` of `gpsr-training-chats` choose the variant of the
+  world query tool. `PlanModel` and `gpsr-evaluate` must get the same.
+- The model learns only the assistant turns: the instruction, the tool answers and the general
+  questions are masked out of the loss.
+- `--help` lists every setting. The run writes `lora_adapter/`, `tensorboard/`, `summary.json`
+  and the GGUF file in `merged_model_gguf/`. The run directory must not exist yet.
+- Unsloth is not part of the CRAM workspace, because it pins older versions of `transformers`
+  and `huggingface-hub`. Its environment needs Unsloth, TRL, PEFT, `datasets`, PyTorch,
+  TensorBoard, and `inflect`, `lemminflect`, `ordered-set` and `rustworkx` for the plan dataset.
+- On an AMD graphics card, `HIP_VISIBLE_DEVICES` selects the card ROCm trains on.
 
 ## Setup
 

@@ -18,6 +18,7 @@ from cramspeech.plan_dataset.commands import (
 )
 from cramspeech.plan_dataset.dataset import (
     AssistantTurn,
+    ChatMarkup,
     DatasetExporter,
     DatasetFileName,
     DatasetManifest,
@@ -42,10 +43,13 @@ from cramspeech.plan_dataset.exceptions import (
 from cramspeech.plan_dataset.plan_language import InstructionPlan
 from cramspeech.plan_dataset.planning import CommandGoal, InstructionGoal, RobotAtGoal
 from cramspeech.plan_dataset.world import (
+    LocatedSearch,
     PlaceCapability,
+    QuerySignature,
     WorldGraph,
     WorldQuery,
     WorldQueryEngine,
+    WorldResponseFormat,
 )
 
 from .conftest import reveal_everything
@@ -226,6 +230,51 @@ def test_conversation_is_written_as_the_chat_template_of_qwen_writes_it(
     )
 
 
+def test_only_the_assistant_turns_are_learned(
+    query_turn: QueryTurn, plan_turn: PlanTurn
+) -> None:
+    """
+    Training learns the text and the end tag of every assistant turn, and no token of
+    the instruction or of a tool answer.
+    """
+    conversation = PlanningConversation(
+        instruction="Open the fridge.",
+        robot_location="kitchen_1",
+        exchanges=(
+            QueryExchange(
+                turn=query_turn,
+                responses=("kitchen_1: fridge_1 [closed]", "No place matches."),
+            ),
+        ),
+        plan_turn=plan_turn,
+    )
+    formatter = MultiTurnChatFormatter()
+
+    parts = formatter.render_parts(
+        messages=formatter.conversation_messages(conversation=conversation)
+    )
+
+    assert [part.text for part in parts if part.is_learned] == [
+        f"{query_turn.render_text()}{ChatMarkup.MESSAGE_END}",
+        f"{plan_turn.render_text()}{ChatMarkup.MESSAGE_END}",
+    ]
+    assert "".join(part.text for part in parts) == formatter.render_conversation(
+        conversation=conversation
+    )
+
+
+def test_search_call_reads_back_to_itself() -> None:
+    """
+    A call with a word and a location reads back as the search it writes.
+    """
+    turn = QueryTurn(queries=(LocatedSearch(query="cup", location="kitchen"),))
+
+    assert (
+        AssistantTurn.read_text(text=turn.render_text(), lookup_type=LocatedSearch)
+        == turn
+    )
+
+
 # %% oracle
 def test_oracle_asks_for_each_location_before_the_plan_names_it(
     world_graph: WorldGraph, start_state: SymbolicState
@@ -274,6 +323,59 @@ def test_oracle_asks_for_each_location_before_the_plan_names_it(
             for query in queries
         ),
         plan_turn=PlanTurn(plan=plan),
+    )
+
+
+def test_oracle_searches_by_word_and_answers_in_json(
+    world_graph: WorldGraph, start_state: SymbolicState
+) -> None:
+    """
+    With the other signature the oracle asks for the same words, and its answers come in
+    the chosen format.
+    """
+    plan = InstructionPlan.from_python_text(
+        text='navigate(location="side_table_1")\nfind(object="apple")'
+    )
+    drawn_instruction = DrawnInstruction(
+        sentence="Find an apple.",
+        goal=InstructionGoal(
+            commands=(
+                CommandGoal(
+                    stages=(
+                        (RobotAtGoal(target_identifiers=frozenset({"side_table_1"})),),
+                    )
+                ),
+            )
+        ),
+        state=start_state,
+        allowed_identifiers=reveal_everything(world_graph=world_graph),
+        plan=plan,
+        situation_kind=SituationKind.CLEAN_MAP,
+        style=UtteranceStyle.OFFICIAL,
+        command_paths=(),
+        composed_command_count=0,
+        needs_world_query=True,
+    )
+    query = LocatedSearch(query="apple")
+
+    conversation = OracleTrajectoryBuilder(
+        world_graph=world_graph,
+        query_signature=QuerySignature.QUERY_AND_LOCATION,
+        response_format=WorldResponseFormat.JSON,
+    ).build_conversation(drawn_instruction=drawn_instruction)
+
+    assert conversation.exchanges == (
+        QueryExchange(
+            turn=QueryTurn(queries=(query,)),
+            responses=(
+                WorldQueryEngine(
+                    world_graph=world_graph,
+                    response_formatter=WorldResponseFormat.JSON.formatter,
+                )
+                .execute_query(query=query)
+                .text,
+            ),
+        ),
     )
 
 

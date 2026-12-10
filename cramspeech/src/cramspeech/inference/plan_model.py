@@ -7,7 +7,7 @@ it has seen.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, fields
+from dataclasses import MISSING, dataclass, fields
 from enum import IntEnum, StrEnum
 from functools import cached_property
 from itertools import combinations
@@ -35,7 +35,14 @@ from cramspeech.plan_dataset.dataset import (
 from cramspeech.plan_dataset.exceptions import PlanLanguageError
 from cramspeech.plan_dataset.plan_language import PlanKeyword, PlanStep
 from cramspeech.plan_dataset.planning import InstructionGoal
-from cramspeech.plan_dataset.world import WorldGraph, WorldQuery, WorldQueryEngine
+from cramspeech.plan_dataset.world import (
+    QuerySignature,
+    WorldGraph,
+    WorldLookup,
+    WorldQuery,
+    WorldQueryEngine,
+    WorldResponseFormat,
+)
 
 
 # %% Completions
@@ -83,7 +90,7 @@ class GrammarRule(StrEnum):
 
     QUERY_ARGUMENTS = "query-arguments"
     """
-    The filters of one query, in the order of :class:`WorldQuery`.
+    The arguments of one query, in the order of the fields of its lookup type.
     """
 
     PLAN = "plan"
@@ -122,6 +129,11 @@ class AgentTurnGrammar:
     revealed_location_identifiers: frozenset[str]
     """
     The rooms and places a plan may name. At least one.
+    """
+
+    lookup_type: type[WorldLookup] = WorldQuery
+    """
+    The arguments a call of the world query tool takes.
     """
 
     allow_thinking: bool = False
@@ -208,25 +220,41 @@ class AgentTurnGrammar:
         )
         end = self.literal(text=f"}}}}\n{ChatMarkup.TOOL_CALL_END}")
         line_feed = self.literal(text="\n")
-        call = f"{start} {GrammarRule.QUERY_ARGUMENTS}? {end}"
+        has_required_argument = any(
+            lookup_field.default is MISSING for lookup_field in fields(self.lookup_type)
+        )
+        arguments = GrammarRule.QUERY_ARGUMENTS + ("" if has_required_argument else "?")
+        call = f"{start} {arguments} {end}"
         return f"{call} ({line_feed} {call}){{0,{self.maximum_turn_query_count - 1}}}"
 
     def query_arguments_rule(self) -> str:
         """
-        :return: Every non-empty selection of the filters of :class:`WorldQuery`, in
-            their order, a filter typed by an enumeration taking only its values.
+        :return: Every non-empty selection of the arguments of :attr:`lookup_type`
+            that holds all required ones, in the order of its fields, an argument typed
+            by an enumeration taking only its values.
         """
-        types = get_type_hints(WorldQuery)
-        arguments = [
-            f"{self.literal(text=json.dumps(query_field.name) + ': ')} "
-            f"{self.value_rule(value_type=types[query_field.name])}"
-            for query_field in fields(WorldQuery)
+        types = get_type_hints(self.lookup_type)
+        lookup_fields = fields(self.lookup_type)
+        optional_names = [
+            lookup_field.name
+            for lookup_field in lookup_fields
+            if lookup_field.default is not MISSING
         ]
         separator = self.literal(text=", ")
+        selections = [
+            [
+                f"{self.literal(text=json.dumps(lookup_field.name) + ': ')} "
+                f"{self.value_rule(value_type=types[lookup_field.name])}"
+                for lookup_field in lookup_fields
+                if lookup_field.default is MISSING or lookup_field.name in chosen
+            ]
+            for size in range(len(optional_names) + 1)
+            for chosen in combinations(optional_names, size)
+        ]
         return " | ".join(
             f"({f' {separator} '.join(selection)})"
-            for size in range(1, len(arguments) + 1)
-            for selection in combinations(arguments, size)
+            for selection in selections
+            if selection
         )
 
     def value_rule(self, *, value_type: Any) -> str:
@@ -349,6 +377,16 @@ class PlanModel(InstructionPlanner, QuestionAnswerer):
     Whether a turn may begin with reasoning.
     """
 
+    query_signature: QuerySignature = QuerySignature.FILTERS
+    """
+    The arguments the world query tool takes, as the model was trained on them.
+    """
+
+    response_format: WorldResponseFormat = WorldResponseFormat.COMPACT_ROOM_LINES
+    """
+    How the answers of the world query tool look, as the model was trained on them.
+    """
+
     @classproperty
     def greedy_temperature(cls) -> float:
         """
@@ -395,6 +433,7 @@ class PlanModel(InstructionPlanner, QuestionAnswerer):
         engine = WorldQueryEngine(
             world_graph=world_graph,
             open_containers=open_containers,
+            response_formatter=self.response_format.formatter,
             revealed_location_identifiers={robot_location},
         )
         exchanges: tuple[QueryExchange, ...] = ()
@@ -409,6 +448,7 @@ class PlanModel(InstructionPlanner, QuestionAnswerer):
                     revealed_location_identifiers=frozenset(
                         engine.revealed_location_identifiers
                     ),
+                    lookup_type=self.query_signature.lookup_type,
                     allow_thinking=self.reasoning_format is ReasoningFormat.THINK_TAGS,
                     allow_queries=len(exchanges) < self.maximum_query_turn_count,
                 ),
@@ -443,9 +483,11 @@ class PlanModel(InstructionPlanner, QuestionAnswerer):
             text=self.complete_text(
                 prompt=prompt,
                 maximum_token_count=self.maximum_turn_token_count,
+                temperature=self.greedy_temperature,
                 grammar=LlamaGrammar.from_string(grammar.to_gbnf_text(), verbose=False),
             ),
             reasoning_format=self.reasoning_format,
+            lookup_type=self.query_signature.lookup_type,
         )
 
     def answer_question(self, *, question: str) -> str:
@@ -454,6 +496,7 @@ class PlanModel(InstructionPlanner, QuestionAnswerer):
                 messages=[ChatMessage(role=ChatRole.USER, text=question)]
             ),
             maximum_token_count=self.maximum_answer_token_count,
+            temperature=self.greedy_temperature,
         )
 
     def complete_text(
@@ -461,21 +504,26 @@ class PlanModel(InstructionPlanner, QuestionAnswerer):
         *,
         prompt: str,
         maximum_token_count: int,
+        temperature: float,
         grammar: LlamaGrammar | None = None,
+        seed: int | None = None,
     ) -> str:
         """
         :param prompt: The chat so far, ending where the next assistant message begins.
         :param maximum_token_count: The most tokens the model writes.
+        :param temperature: How far the sampling strays from the likeliest token.
         :param grammar: What the model may write, or none to let it write anything.
+        :param seed: Makes sampling the same on every run, or none for a random seed.
         :return: What the model writes until the message ends.
         """
         completion = self.language_model.create_completion(
             prompt=prompt,
             max_tokens=maximum_token_count,
-            temperature=self.greedy_temperature,
+            temperature=temperature,
             repeat_penalty=self.no_repetition_penalty,
             grammar=grammar,
             stop=[ChatMarkup.MESSAGE_END],
+            seed=seed,
         )
         [choice] = completion[CompletionKey.CHOICES]
         return choice[CompletionKey.TEXT]

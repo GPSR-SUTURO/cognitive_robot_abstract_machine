@@ -5,13 +5,22 @@ the places, and the tool a model asks about them.
 
 from __future__ import annotations
 
+import json
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import MISSING, dataclass, field, fields, replace
 from enum import StrEnum
 from functools import cached_property
 
-from krrood.entity_query_language.factories import contains, entity, variable_from
+from krrood.entity_query_language.factories import (
+    ConditionType,
+    contains,
+    entity,
+    or_,
+    variable_from,
+)
+from krrood.patterns.classproperty import classproperty
+from typing_extensions import Self
 
 
 # %% vocabulary
@@ -264,7 +273,65 @@ class WorldGraph:
 
 # %% query
 @dataclass(frozen=True, kw_only=True)
-class WorldQuery:
+class WorldLookup(ABC):
+    """
+    The arguments of one call of the world query tool, which select the places the
+    answer names. The fields are the arguments, those without a default required.
+    """
+
+    @abstractmethod
+    def conditions(self, *, candidate: MatchedPlace) -> list[ConditionType]:
+        """
+        :param candidate: A variable over the places of the world.
+        :return: The conditions a place passes to be named.
+        """
+
+    @classmethod
+    def from_arguments(cls, *, arguments: dict[str, str]) -> Self | None:
+        """
+        :param arguments: The arguments of a tool call, by name.
+        :return: The lookup, or none if a required argument is missing or an argument
+            is unknown.
+        """
+        names = {lookup_field.name for lookup_field in fields(cls)}
+        required = {
+            lookup_field.name
+            for lookup_field in fields(cls)
+            if lookup_field.default is MISSING
+        }
+        if not required <= arguments.keys() <= names:
+            return None
+        return cls(**arguments)
+
+    @classmethod
+    @abstractmethod
+    def from_object_word(cls, *, word: str) -> Self:
+        """
+        :param word: The type of an object.
+        :return: The lookup for the places where such an object is visible.
+        """
+
+    @classmethod
+    @abstractmethod
+    def from_room_word(cls, *, word: str) -> Self:
+        """
+        :param word: The identifier or the kind of a room.
+        :return: The lookup for the places in such a room.
+        """
+
+    @classmethod
+    @abstractmethod
+    def from_place_words(cls, *, place_word: str, room_word: str | None = None) -> Self:
+        """
+        :param place_word: The identifier or a type of a place.
+        :param room_word: The identifier or the kind of the room the place is in, or
+            none for any room.
+        :return: The lookup for such places.
+        """
+
+
+@dataclass(frozen=True, kw_only=True)
+class WorldQuery(WorldLookup):
     """
     A question for the places that pass every given filter.
     """
@@ -288,6 +355,116 @@ class WorldQuery:
     """
     What the place can be used for.
     """
+
+    def conditions(self, *, candidate: MatchedPlace) -> list[ConditionType]:
+        return [
+            contains(names, value)
+            for names, value in (
+                (candidate.room.names, self.room),
+                (candidate.place.names, self.place),
+                (candidate.visible_object_names, self.object_name),
+                (candidate.place.capabilities, self.capability),
+            )
+            if value is not None
+        ]
+
+    @classmethod
+    def from_arguments(cls, *, arguments: dict[str, str]) -> Self | None:
+        """
+        Differs from :meth:`WorldLookup.from_arguments` in also returning none for a
+        capability that is no :class:`PlaceCapability`.
+        """
+        query = super().from_arguments(arguments=arguments)
+        if query is None or query.capability is None:
+            return query
+        if query.capability not in PlaceCapability:
+            return None
+        return replace(query, capability=PlaceCapability(query.capability))
+
+    @classmethod
+    def from_object_word(cls, *, word: str) -> Self:
+        return cls(object_name=word)
+
+    @classmethod
+    def from_room_word(cls, *, word: str) -> Self:
+        return cls(room=word)
+
+    @classmethod
+    def from_place_words(cls, *, place_word: str, room_word: str | None = None) -> Self:
+        return cls(room=room_word, place=place_word)
+
+
+@dataclass(frozen=True, kw_only=True)
+class LocatedSearch(WorldLookup):
+    """
+    A search for one word, which a room, a place, a visible object or a capability of
+    the place has to match, optionally limited to a room or place.
+    """
+
+    query: str
+    """
+    The identifier, kind or type of the room, the place or a visible object, or a
+    capability of the place.
+    """
+
+    location: str | None = None
+    """
+    The identifier, kind or type of the room or of the place itself.
+    """
+
+    def conditions(self, *, candidate: MatchedPlace) -> list[ConditionType]:
+        query_condition = or_(
+            contains(candidate.room.names, self.query),
+            contains(candidate.place.names, self.query),
+            contains(candidate.visible_object_names, self.query),
+            contains(candidate.place.capabilities, self.query),
+        )
+        if self.location is None:
+            return [query_condition]
+        return [
+            query_condition,
+            or_(
+                contains(candidate.room.names, self.location),
+                contains(candidate.place.names, self.location),
+            ),
+        ]
+
+    @classmethod
+    def from_object_word(cls, *, word: str) -> Self:
+        return cls(query=word)
+
+    @classmethod
+    def from_room_word(cls, *, word: str) -> Self:
+        return cls(query=word)
+
+    @classmethod
+    def from_place_words(cls, *, place_word: str, room_word: str | None = None) -> Self:
+        return cls(query=place_word, location=room_word)
+
+
+class QuerySignature(StrEnum):
+    """
+    The arguments the world query tool takes.
+    """
+
+    FILTERS = "filters"
+    """
+    The filters of :class:`WorldQuery`: room, place, visible object and capability.
+    """
+
+    QUERY_AND_LOCATION = "query_and_location"
+    """
+    The word and the optional location of :class:`LocatedSearch`.
+    """
+
+    @property
+    def lookup_type(self) -> type[WorldLookup]:
+        """
+        The arguments of one call.
+        """
+        if self is QuerySignature.FILTERS:
+            return WorldQuery
+        return LocatedSearch
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -364,27 +541,12 @@ class WorldResponseFormatter(ABC):
             objects, and of nothing else.
         """
 
-
-@dataclass(kw_only=True)
-class CompactRoomLineFormatter(WorldResponseFormatter):
-    """
-    Writes one line per room, such as ``kitchen_1: fridge_1 [closed], table_1 (cup_1)``.
-    """
-
-    def render_query_matches(
-        self, *, matches: tuple[MatchedPlace, ...], truncated_count: int
-    ) -> str:
-        if not matches:
-            return "No place matches."
-        places_by_room: defaultdict[str, list[str]] = defaultdict(list)
-        for match in matches:
-            places_by_room[match.room.identifier].append(self.render_place(match=match))
-        lines = [
-            f"{room}: {', '.join(places)}" for room, places in places_by_room.items()
-        ]
-        if truncated_count:
-            lines.append(f"More matching places: {truncated_count}")
-        return "\n".join(lines)
+    @classproperty
+    def no_match_text(cls) -> str:
+        """
+        The answer when no place matches.
+        """
+        return "No place matches."
 
     @staticmethod
     def render_place(*, match: MatchedPlace) -> str:
@@ -398,6 +560,155 @@ class CompactRoomLineFormatter(WorldResponseFormatter):
         if match.visible_objects:
             text += f" ({', '.join(item.identifier for item in match.visible_objects)})"
         return text
+
+
+@dataclass(kw_only=True)
+class CompactRoomLineFormatter(WorldResponseFormatter):
+    """
+    Writes one line per room, such as ``kitchen_1: fridge_1 [closed], table_1 (cup_1)``.
+    """
+
+    def render_query_matches(
+        self, *, matches: tuple[MatchedPlace, ...], truncated_count: int
+    ) -> str:
+        if not matches:
+            return self.no_match_text
+        places_by_room: defaultdict[str, list[str]] = defaultdict(list)
+        for match in matches:
+            places_by_room[match.room.identifier].append(self.render_place(match=match))
+        lines = [
+            f"{room}: {', '.join(places)}" for room, places in places_by_room.items()
+        ]
+        if truncated_count:
+            lines.append(f"More matching places: {truncated_count}")
+        return "\n".join(lines)
+
+
+@dataclass(kw_only=True)
+class BulletListFormatter(WorldResponseFormatter):
+    """
+    Writes one bullet per place, such as ``- kitchen_1: fridge_1 [closed] (cup_1)``.
+    """
+
+    def render_query_matches(
+        self, *, matches: tuple[MatchedPlace, ...], truncated_count: int
+    ) -> str:
+        if not matches:
+            return self.no_match_text
+        lines = [
+            f"- {match.room.identifier}: {self.render_place(match=match)}"
+            for match in matches
+        ]
+        if truncated_count:
+            lines.append(f"- {truncated_count} more matching places")
+        return "\n".join(lines)
+
+
+class ResponseKey(StrEnum):
+    """
+    The keys of an answer of :class:`JsonFormatter`.
+    """
+
+    PLACES = "places"
+    """
+    The places the answer names.
+    """
+
+    ROOM = "room"
+    """
+    The room of a place.
+    """
+
+    PLACE = "place"
+    """
+    The identifier of a place.
+    """
+
+    OPEN = "open"
+    """
+    Whether a place that opens stands open.
+    """
+
+    OBJECTS = "objects"
+    """
+    The visible objects at a place.
+    """
+
+    MORE_PLACES = "more_places"
+    """
+    How many further places match.
+    """
+
+
+@dataclass(kw_only=True)
+class JsonFormatter(WorldResponseFormatter):
+    """
+    Writes the places as one line of JSON, such as
+    ``{"places": [{"room": "kitchen_1", "place": "fridge_1", "open": false}]}``.
+    """
+
+    def render_query_matches(
+        self, *, matches: tuple[MatchedPlace, ...], truncated_count: int
+    ) -> str:
+        if not matches:
+            return self.no_match_text
+        answer: dict[str, object] = {
+            ResponseKey.PLACES: [self.describe_place(match=match) for match in matches]
+        }
+        if truncated_count:
+            answer[ResponseKey.MORE_PLACES] = truncated_count
+        return json.dumps(answer, ensure_ascii=False)
+
+    @staticmethod
+    def describe_place(*, match: MatchedPlace) -> dict[str, object]:
+        """
+        :param match: The place to name.
+        :return: Its room and identifier, whether it is open if it opens, and its
+            visible objects if it has any.
+        """
+        description: dict[str, object] = {
+            ResponseKey.ROOM: match.room.identifier,
+            ResponseKey.PLACE: match.place.identifier,
+        }
+        if PlaceCapability.OPENABLE in match.place.capabilities:
+            description[ResponseKey.OPEN] = match.is_open
+        if match.visible_objects:
+            description[ResponseKey.OBJECTS] = [
+                item.identifier for item in match.visible_objects
+            ]
+        return description
+
+
+class WorldResponseFormat(StrEnum):
+    """
+    The ways the text of an answer of the world query tool can look.
+    """
+
+    COMPACT_ROOM_LINES = "compact_room_lines"
+    """
+    One line per room, written by :class:`CompactRoomLineFormatter`.
+    """
+
+    BULLET_LIST = "bullet_list"
+    """
+    One bullet per place, written by :class:`BulletListFormatter`.
+    """
+
+    JSON = "json"
+    """
+    One line of JSON, written by :class:`JsonFormatter`.
+    """
+
+    @property
+    def formatter(self) -> WorldResponseFormatter:
+        """
+        Writes answers in this format.
+        """
+        if self is WorldResponseFormat.COMPACT_ROOM_LINES:
+            return CompactRoomLineFormatter()
+        if self is WorldResponseFormat.BULLET_LIST:
+            return BulletListFormatter()
+        return JsonFormatter()
 
 
 # %% query tool
@@ -439,9 +750,9 @@ class WorldQueryEngine:
     The objects that the answers so far have named.
     """
 
-    def execute_query(self, *, query: WorldQuery) -> WorldQueryResult:
+    def execute_query(self, *, query: WorldLookup) -> WorldQueryResult:
         """
-        :param query: The filters a place has to pass.
+        :param query: The arguments of a call of the tool.
         :return: The first matching places in the order of the world graph.
         """
         all_matches = self.find_matches(query=query)
@@ -463,21 +774,15 @@ class WorldQueryEngine:
             ),
         )
 
-    def find_matches(self, *, query: WorldQuery) -> tuple[MatchedPlace, ...]:
+    def find_matches(self, *, query: WorldLookup) -> tuple[MatchedPlace, ...]:
         """
-        :param query: The filters a place has to pass.
+        :param query: The arguments of a call of the tool.
         :return: All matching places in the order of the world graph.
         """
         candidate = variable_from(self.describe_places())
         matches = entity(candidate)
-        for names, value in (
-            (candidate.room.names, query.room),
-            (candidate.place.names, query.place),
-            (candidate.visible_object_names, query.object_name),
-            (candidate.place.capabilities, query.capability),
-        ):
-            if value is not None:
-                matches = matches.where(contains(names, value))
+        for condition in query.conditions(candidate=candidate):
+            matches = matches.where(condition)
         return tuple(matches.evaluate())
 
     def describe_places(self) -> list[MatchedPlace]:
