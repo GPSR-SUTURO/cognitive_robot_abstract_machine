@@ -8,8 +8,10 @@ from __future__ import annotations
 import pytest
 import sounddevice
 from cramspeech.microphone import Microphone, Recording
-from cramspeech.plan_dataset.commands import CommandCatalog
-from cramspeech.plan_dataset.world import (
+from cramspeech.plan_dataset.commands import (
+    CommandCatalog,
+)
+from cramspeech.planning_core.world import (
     ObjectNode,
     PlaceCapability,
     PlaceNode,

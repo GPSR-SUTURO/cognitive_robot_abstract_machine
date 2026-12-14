@@ -25,14 +25,22 @@ from cramspeech.inference.plan_model import PlanModel
 from cramspeech.plan_dataset.dataset import (
     DatasetFileName,
     DatasetSplit,
+    TaskBundle,
+)
+from cramspeech.plan_training.command_line import CommandLineSettings
+from cramspeech.plan_training.scoring import (
+    ConversationScorer,
+    EpisodeEvaluation,
+)
+from cramspeech.planning_core.conversation import (
     InstructionPlanner,
     PlanningConversation,
     QuestionAnswerer,
-    TaskBundle,
 )
-from cramspeech.plan_dataset.world import QuerySignature, WorldResponseFormat
-from cramspeech.plan_training.command_line import CommandLineSettings
-from cramspeech.plan_training.scoring import ConversationScorer, EpisodeEvaluation
+from cramspeech.planning_core.world import (
+    QuerySignature,
+    WorldResponseFormat,
+)
 
 
 # %% episodes
@@ -108,7 +116,9 @@ class InteractiveEpisodeEvaluator:
         drawn_instruction = episode.drawn_instruction
         conversation = self.planner.plan_instruction(
             instruction=drawn_instruction.sentence,
-            world_graph=episode.world_graph,
+            world_graph=drawn_instruction.state.believed_world_graph(
+                world_graph=episode.world_graph
+            ),
             robot_location=drawn_instruction.state.robot_location,
             open_containers=drawn_instruction.state.open_containers,
         )

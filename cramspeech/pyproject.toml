@@ -53,11 +53,9 @@ workspace = [
 ]
 
 [tool.krrood.core-boundary]
-# The modules of the plan dataset that load without the extra `dataset`.
+# What runtime planning needs, which loads without the dataset generator.
 core = [
-    "cramspeech.plan_dataset.exceptions",
-    "cramspeech.plan_dataset.plan_language",
-    "cramspeech.plan_dataset.world",
+    "cramspeech.planning_core",
 ]
 dependencies = [
     "krrood",

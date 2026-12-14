@@ -10,39 +10,53 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
-from cramspeech.plan_dataset.commands import (
-    CommandCatalog,
+from cramspeech.plan_dataset.command_binder import (
     DrawnInstruction,
     UtteranceStyle,
 )
+from cramspeech.plan_dataset.commands import (
+    CommandCatalog,
+)
 from cramspeech.plan_dataset.dataset import (
-    AssistantTurn,
-    ChatMarkup,
     DatasetExporter,
     DatasetFileName,
     DatasetManifest,
     DatasetSplit,
     EpisodeGenerator,
-    MultiTurnChatFormatter,
     OracleTrajectoryBuilder,
+    SplitSource,
+    TaskBundle,
+)
+from cramspeech.plan_dataset.exceptions import (
+    TooFewWorlds,
+)
+from cramspeech.plan_dataset.planner import (
+    CommandGoal,
+    InstructionGoal,
+    RobotAtGoal,
+)
+from cramspeech.plan_dataset.simulation import (
+    SituationKind,
+    SymbolicState,
+)
+from cramspeech.planning_core.conversation import (
+    AssistantTurn,
+    ChatMarkup,
+    MultiTurnChatFormatter,
     PlanningConversation,
     PlanTurn,
     QueryExchange,
     QueryTurn,
     ReasoningFormat,
-    SplitSource,
-    TaskBundle,
 )
-from cramspeech.plan_dataset.domain import SituationKind, SymbolicState
-from cramspeech.plan_dataset.exceptions import (
+from cramspeech.planning_core.exceptions import (
     MalformedPlanStatement,
     MalformedToolCall,
-    TooFewWorlds,
 )
-from cramspeech.plan_dataset.plan_language import InstructionPlan
-from cramspeech.plan_dataset.planning import CommandGoal, InstructionGoal, RobotAtGoal
-from cramspeech.plan_dataset.world import (
+from cramspeech.planning_core.plan_language import (
+    InstructionPlan,
+)
+from cramspeech.planning_core.world import (
     LocatedSearch,
     PlaceCapability,
     QuerySignature,
@@ -324,6 +338,59 @@ def test_oracle_asks_for_each_location_before_the_plan_names_it(
         ),
         plan_turn=PlanTurn(plan=plan),
     )
+
+
+def test_oracle_shows_the_map_as_the_robot_believes_it(
+    world_graph: WorldGraph, start_state: SymbolicState
+) -> None:
+    """
+    With the apple in the hand and the knife missing from the map, the answers show
+    neither on the side table.
+    """
+    apple = start_state.object_places["apple_1"]
+    knife = start_state.object_places["knife_1"]
+    state = replace(
+        start_state,
+        held_object_identifier="apple_1",
+        object_locations=start_state.object_locations - {apple},
+        believed_object_locations=start_state.believed_object_locations
+        - {apple, knife},
+    )
+    drawn_instruction = DrawnInstruction(
+        sentence="Bring me the apple.",
+        goal=InstructionGoal(
+            commands=(
+                CommandGoal(
+                    stages=(
+                        (RobotAtGoal(target_identifiers=frozenset({"side_table_1"})),),
+                    )
+                ),
+            )
+        ),
+        state=state,
+        allowed_identifiers=reveal_everything(world_graph=world_graph),
+        plan=InstructionPlan.from_python_text(
+            text='navigate(location="side_table_1")\nnavigate(person="operator")\n'
+            'give(object="apple_1", person="operator")'
+        ),
+        situation_kind=SituationKind.ROBOT_HOLDING_OBJECT,
+        style=UtteranceStyle.OFFICIAL,
+        command_paths=(),
+        composed_command_count=0,
+        needs_world_query=True,
+    )
+
+    conversation = OracleTrajectoryBuilder(world_graph=world_graph).build_conversation(
+        drawn_instruction=drawn_instruction
+    )
+    answers = "\n".join(
+        response
+        for exchange in conversation.exchanges
+        for response in exchange.responses
+    )
+
+    assert "side_table_1" in answers
+    assert "apple" not in answers and "knife" not in answers
 
 
 def test_oracle_searches_by_word_and_answers_in_json(

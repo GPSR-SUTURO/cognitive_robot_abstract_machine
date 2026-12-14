@@ -9,8 +9,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from cramspeech.inference.plan_model import CompletionKey
-from cramspeech.plan_dataset.dataset import ChatMarkup
 from cramspeech.plan_training.conversation_rollout import TextTokenizer, TurnGenerator
+from cramspeech.planning_core.conversation import (
+    ChatMarkup,
+)
 from typing_extensions import Any, Sequence
 
 

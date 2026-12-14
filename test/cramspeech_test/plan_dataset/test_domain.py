@@ -8,11 +8,14 @@ from dataclasses import replace
 from random import Random
 
 import pytest
-
-from krrood.utils import recursive_subclasses
-
-from cramspeech.plan_dataset.domain import (
+from cramspeech.plan_dataset.actions import (
+    ActionDefinition,
     ActionTransitionEngine,
+)
+from cramspeech.plan_dataset.exceptions import (
+    SeveralObjectsHeld,
+)
+from cramspeech.plan_dataset.simulation import (
     BeliefOracle,
     Discovery,
     EscortRecord,
@@ -30,8 +33,7 @@ from cramspeech.plan_dataset.domain import (
     SymbolicState,
     TruthOracle,
 )
-from cramspeech.plan_dataset.exceptions import SeveralObjectsHeld
-from cramspeech.plan_dataset.plan_language import (
+from cramspeech.planning_core.plan_language import (
     AnswerQuestionStep,
     CloseStep,
     CountObjectsStep,
@@ -55,13 +57,14 @@ from cramspeech.plan_dataset.plan_language import (
     SayStep,
     SayToken,
 )
-from cramspeech.plan_dataset.world import (
+from cramspeech.planning_core.world import (
     HouseholdItemNode,
     ObjectNode,
     PlaceCapability,
     PlaceNode,
     WorldGraph,
 )
+from krrood.utils import recursive_subclasses
 
 from .conftest import reveal_everything
 
@@ -156,13 +159,13 @@ def test_fetching_from_a_closed_fridge(
         engine=engine,
         state=start_state,
         steps=[
-            NavigateToLocationStep(location_name="fridge_1"),
-            OpenStep(location_name="fridge_1"),
-            FindObjectStep(object_name="tomato"),
-            PickUpStep(object_name="tomato"),
-            CloseStep(location_name="fridge_1"),
-            NavigateToPersonStep(person_name=PersonName.OPERATOR),
-            GiveStep(object_name="tomato", person_name=PersonName.OPERATOR),
+            NavigateToLocationStep(location="fridge_1"),
+            OpenStep(location="fridge_1"),
+            FindObjectStep(item_name="tomato"),
+            PickUpStep(item_name="tomato"),
+            CloseStep(location="fridge_1"),
+            NavigateToPersonStep(person=PersonName.OPERATOR),
+            GiveStep(item_name="tomato", person=PersonName.OPERATOR),
             SayStep(text="here you are"),
         ],
         allowed_identifiers=reveal_everything(world_graph=world_graph),
@@ -200,12 +203,12 @@ def test_object_placed_into_an_open_container_is_enclosed_there(
         engine=engine,
         state=start_state,
         steps=[
-            NavigateToLocationStep(location_name="fridge_1"),
-            OpenStep(location_name="fridge_1"),
-            NavigateToLocationStep(location_name="side_table_1"),
-            PickUpStep(object_name="apple_1"),
-            NavigateToLocationStep(location_name="fridge_1"),
-            PlaceStep(object_name="apple_1", location_name="fridge_1"),
+            NavigateToLocationStep(location="fridge_1"),
+            OpenStep(location="fridge_1"),
+            NavigateToLocationStep(location="side_table_1"),
+            PickUpStep(item_name="apple_1"),
+            NavigateToLocationStep(location="fridge_1"),
+            PlaceStep(item_name="apple_1", location="fridge_1"),
         ],
         allowed_identifiers=reveal_everything(world_graph=world_graph),
     )
@@ -235,8 +238,8 @@ def test_robot_says_the_count_once(
         engine=engine,
         state=start_state,
         steps=[
-            NavigateToPersonStep(person_name=PersonName.OPERATOR),
-            CountObjectsStep(object_name="fruit"),
+            NavigateToPersonStep(person=PersonName.OPERATOR),
+            CountObjectsStep(item_name="fruit"),
             SayStep(text=SayToken.RESULT),
         ],
         allowed_identifiers=reveal_everything(world_graph=world_graph),
@@ -260,7 +263,7 @@ def test_comparing_search_leaves_the_type_of_the_object_it_found(
         engine=engine,
         state=start_state,
         steps=[
-            FindObjectStep(object_name="knife", superlative=ObjectSuperlative.BIGGEST)
+            FindObjectStep(item_name="knife", superlative=ObjectSuperlative.BIGGEST)
         ],
         allowed_identifiers=reveal_everything(world_graph=world_graph),
     )
@@ -282,10 +285,10 @@ def test_search_finds_objects_in_the_order_of_the_world(
         engine=engine,
         state=start_state,
         steps=[
-            NavigateToLocationStep(location_name="fridge_1"),
-            OpenStep(location_name="fridge_1"),
-            NavigateToLocationStep(location_name="kitchen_1"),
-            FindObjectStep(object_name="food"),
+            NavigateToLocationStep(location="fridge_1"),
+            OpenStep(location="fridge_1"),
+            NavigateToLocationStep(location="kitchen_1"),
+            FindObjectStep(item_name="food"),
         ],
         allowed_identifiers=reveal_everything(world_graph=world_graph),
     )
@@ -315,9 +318,9 @@ def test_object_held_at_the_start_can_be_found_once_put_down(
             operator_location="kitchen_1",
         ),
         steps=[
-            NavigateToLocationStep(location_name="side_table_1"),
-            PlaceStep(object_name="cup_1", location_name="side_table_1"),
-            CountObjectsStep(object_name="cup"),
+            NavigateToLocationStep(location="side_table_1"),
+            PlaceStep(item_name="cup_1", location="side_table_1"),
+            CountObjectsStep(item_name="cup"),
         ],
         allowed_identifiers=reveal_everything(world_graph=held_world) | {"cup_1"},
     )
@@ -331,36 +334,30 @@ def test_object_held_at_the_start_can_be_found_once_put_down(
     [
         pytest.param(
             [
-                NavigateToLocationStep(location_name="desk_1"),
-                CountObjectsStep(object_name="fruit"),
+                NavigateToLocationStep(location="desk_1"),
+                CountObjectsStep(item_name="fruit"),
             ],
             "1",
             id="count objects",
         ),
         pytest.param(
             [
-                NavigateToLocationStep(location_name="desk_1"),
-                CountPeopleStep(person_descriptor="person"),
+                NavigateToLocationStep(location="desk_1"),
+                CountPeopleStep(person="person"),
             ],
             "1",
             id="count people",
         ),
         pytest.param(
             [
-                NavigateToPersonStep(person_name=PersonName.OPERATOR),
-                FindOutStep(
-                    person_name=PersonName.OPERATOR, feature=PersonFeature.NAME
-                ),
+                NavigateToPersonStep(person=PersonName.OPERATOR),
+                FindOutStep(person=PersonName.OPERATOR, feature=PersonFeature.NAME),
             ],
             PersonName.OPERATOR,
             id="find out",
         ),
         pytest.param(
-            [
-                FindObjectStep(
-                    object_name="knife", superlative=ObjectSuperlative.BIGGEST
-                )
-            ],
+            [FindObjectStep(item_name="knife", superlative=ObjectSuperlative.BIGGEST)],
             "knife",
             id="comparing search",
         ),
@@ -403,21 +400,21 @@ def test_result_is_the_real_value_only_under_the_truth(
     [
         pytest.param(
             TruthOracle(),
-            [NavigateToLocationStep(location_name="desk_1")],
+            [NavigateToLocationStep(location="desk_1")],
             {"desk_1"},
             FailureKind.UNREVEALED_ENTITY,
             id="navigate to an unrevealed place",
         ),
         pytest.param(
             TruthOracle(),
-            [PickUpStep(object_name="tomato_1")],
+            [PickUpStep(item_name="tomato_1")],
             {"tomato_1"},
             FailureKind.UNREVEALED_ENTITY,
             id="pick up an unrevealed object",
         ),
         pytest.param(
             TruthOracle(),
-            [NavigateToPersonStep(person_name="alice")],
+            [NavigateToPersonStep(person="alice")],
             set(),
             FailureKind.UNKNOWN_ENTITY,
             id="navigate to an unknown person",
@@ -425,8 +422,8 @@ def test_result_is_the_real_value_only_under_the_truth(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToLocationStep(location_name="side_table_1"),
-                OpenStep(location_name="side_table_1"),
+                NavigateToLocationStep(location="side_table_1"),
+                OpenStep(location="side_table_1"),
             ],
             set(),
             FailureKind.NOT_OPENABLE,
@@ -434,7 +431,7 @@ def test_result_is_the_real_value_only_under_the_truth(
         ),
         pytest.param(
             TruthOracle(),
-            [OpenStep(location_name="fridge_1")],
+            [OpenStep(location="fridge_1")],
             set(),
             FailureKind.WRONG_LOCATION,
             id="open from afar",
@@ -442,10 +439,10 @@ def test_result_is_the_real_value_only_under_the_truth(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToLocationStep(location_name="side_table_1"),
-                PickUpStep(object_name="apple_1"),
-                NavigateToLocationStep(location_name="fridge_1"),
-                OpenStep(location_name="fridge_1"),
+                NavigateToLocationStep(location="side_table_1"),
+                PickUpStep(item_name="apple_1"),
+                NavigateToLocationStep(location="fridge_1"),
+                OpenStep(location="fridge_1"),
             ],
             set(),
             FailureKind.HAND_NOT_EMPTY,
@@ -454,9 +451,9 @@ def test_result_is_the_real_value_only_under_the_truth(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToLocationStep(location_name="fridge_1"),
-                OpenStep(location_name="fridge_1"),
-                OpenStep(location_name="fridge_1"),
+                NavigateToLocationStep(location="fridge_1"),
+                OpenStep(location="fridge_1"),
+                OpenStep(location="fridge_1"),
             ],
             set(),
             FailureKind.CONTAINER_ALREADY_OPEN,
@@ -465,8 +462,8 @@ def test_result_is_the_real_value_only_under_the_truth(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToLocationStep(location_name="fridge_1"),
-                CloseStep(location_name="fridge_1"),
+                NavigateToLocationStep(location="fridge_1"),
+                CloseStep(location="fridge_1"),
             ],
             set(),
             FailureKind.CONTAINER_CLOSED,
@@ -475,8 +472,8 @@ def test_result_is_the_real_value_only_under_the_truth(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToLocationStep(location_name="fridge_1"),
-                FindObjectStep(object_name="tomato"),
+                NavigateToLocationStep(location="fridge_1"),
+                FindObjectStep(item_name="tomato"),
             ],
             set(),
             FailureKind.OBJECT_NOT_FOUND,
@@ -485,9 +482,9 @@ def test_result_is_the_real_value_only_under_the_truth(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToLocationStep(location_name="side_table_1"),
-                PickUpStep(object_name="apple_1"),
-                PickUpStep(object_name="knife_1"),
+                NavigateToLocationStep(location="side_table_1"),
+                PickUpStep(item_name="apple_1"),
+                PickUpStep(item_name="knife_1"),
             ],
             set(),
             FailureKind.HAND_NOT_EMPTY,
@@ -495,7 +492,7 @@ def test_result_is_the_real_value_only_under_the_truth(
         ),
         pytest.param(
             TruthOracle(),
-            [PickUpStep(object_name="fruit")],
+            [PickUpStep(item_name="fruit")],
             set(),
             FailureKind.OBJECT_NOT_DISCOVERED,
             id="pick up words no search bound",
@@ -503,9 +500,9 @@ def test_result_is_the_real_value_only_under_the_truth(
         pytest.param(
             BeliefOracle(),
             [
-                NavigateToLocationStep(location_name="fridge_1"),
-                OpenStep(location_name="fridge_1"),
-                PickUpStep(object_name="tomato_1"),
+                NavigateToLocationStep(location="fridge_1"),
+                OpenStep(location="fridge_1"),
+                PickUpStep(item_name="tomato_1"),
             ],
             set(),
             FailureKind.OBJECT_NOT_FOUND,
@@ -513,7 +510,7 @@ def test_result_is_the_real_value_only_under_the_truth(
         ),
         pytest.param(
             TruthOracle(),
-            [PickUpStep(object_name="apple_1")],
+            [PickUpStep(item_name="apple_1")],
             set(),
             FailureKind.WRONG_LOCATION,
             id="pick up from afar",
@@ -521,8 +518,8 @@ def test_result_is_the_real_value_only_under_the_truth(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToLocationStep(location_name="fridge_1"),
-                PickUpStep(object_name="tomato_1"),
+                NavigateToLocationStep(location="fridge_1"),
+                PickUpStep(item_name="tomato_1"),
             ],
             set(),
             FailureKind.CONTAINER_CLOSED,
@@ -531,9 +528,9 @@ def test_result_is_the_real_value_only_under_the_truth(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToLocationStep(location_name="fridge_1"),
-                OpenStep(location_name="fridge_1"),
-                PickUpStep(object_name="tomato_1"),
+                NavigateToLocationStep(location="fridge_1"),
+                OpenStep(location="fridge_1"),
+                PickUpStep(item_name="tomato_1"),
             ],
             set(),
             FailureKind.OBJECT_MAPPED_ELSEWHERE,
@@ -541,7 +538,7 @@ def test_result_is_the_real_value_only_under_the_truth(
         ),
         pytest.param(
             TruthOracle(),
-            [PlaceStep(object_name="apple_1", location_name="kitchen_1")],
+            [PlaceStep(item_name="apple_1", location="kitchen_1")],
             set(),
             FailureKind.NOT_HOLDING_OBJECT,
             id="place with an empty hand",
@@ -549,9 +546,9 @@ def test_result_is_the_real_value_only_under_the_truth(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToLocationStep(location_name="side_table_1"),
-                PickUpStep(object_name="apple_1"),
-                PlaceStep(object_name="knife_1", location_name="side_table_1"),
+                NavigateToLocationStep(location="side_table_1"),
+                PickUpStep(item_name="apple_1"),
+                PlaceStep(item_name="knife_1", location="side_table_1"),
             ],
             set(),
             FailureKind.NOT_HOLDING_OBJECT,
@@ -560,9 +557,9 @@ def test_result_is_the_real_value_only_under_the_truth(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToLocationStep(location_name="side_table_1"),
-                PickUpStep(object_name="apple_1"),
-                PlaceStep(object_name="apple_1", location_name="kitchen_1"),
+                NavigateToLocationStep(location="side_table_1"),
+                PickUpStep(item_name="apple_1"),
+                PlaceStep(item_name="apple_1", location="kitchen_1"),
             ],
             set(),
             FailureKind.NOT_A_PLACE,
@@ -571,9 +568,9 @@ def test_result_is_the_real_value_only_under_the_truth(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToLocationStep(location_name="side_table_1"),
-                PickUpStep(object_name="apple_1"),
-                PlaceStep(object_name="apple_1", location_name="desk_1"),
+                NavigateToLocationStep(location="side_table_1"),
+                PickUpStep(item_name="apple_1"),
+                PlaceStep(item_name="apple_1", location="desk_1"),
             ],
             set(),
             FailureKind.WRONG_LOCATION,
@@ -582,10 +579,10 @@ def test_result_is_the_real_value_only_under_the_truth(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToLocationStep(location_name="side_table_1"),
-                PickUpStep(object_name="apple_1"),
-                NavigateToLocationStep(location_name="fridge_1"),
-                PlaceStep(object_name="apple_1", location_name="fridge_1"),
+                NavigateToLocationStep(location="side_table_1"),
+                PickUpStep(item_name="apple_1"),
+                NavigateToLocationStep(location="fridge_1"),
+                PlaceStep(item_name="apple_1", location="fridge_1"),
             ],
             set(),
             FailureKind.CONTAINER_CLOSED,
@@ -594,9 +591,9 @@ def test_result_is_the_real_value_only_under_the_truth(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToLocationStep(location_name="side_table_1"),
-                PickUpStep(object_name="apple_1"),
-                GiveStep(object_name="apple_1", person_name=PersonName.OPERATOR),
+                NavigateToLocationStep(location="side_table_1"),
+                PickUpStep(item_name="apple_1"),
+                GiveStep(item_name="apple_1", person=PersonName.OPERATOR),
             ],
             set(),
             FailureKind.WRONG_LOCATION,
@@ -612,7 +609,7 @@ def test_result_is_the_real_value_only_under_the_truth(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToPersonStep(person_name=PersonName.OPERATOR),
+                NavigateToPersonStep(person=PersonName.OPERATOR),
                 SayStep(text=SayToken.RESULT),
             ],
             set(),
@@ -656,7 +653,7 @@ def test_location_that_does_not_exist_counts_as_unrevealed(
 
     outcome = engine.apply_step(
         state=start_state,
-        step=NavigateToLocationStep(location_name="garage_1"),
+        step=NavigateToLocationStep(location="garage_1"),
         allowed_identifiers=reveal_everything(world_graph=world_graph) | {"garage_1"},
     )
 
@@ -855,14 +852,14 @@ def test_world_without_objects_allows_only_a_clean_map(
 
 
 # %% people
-def test_every_step_has_a_transition(world_graph: WorldGraph) -> None:
+def test_every_step_has_an_action_definition() -> None:
     """
-    A step of the plan language that the engine cannot run would fail only in a plan
-    that uses it.
+    A step of the plan language without a definition would fail only in a plan that uses
+    it.
     """
-    engine = ActionTransitionEngine(world_graph=world_graph, oracle=TruthOracle())
-
-    assert set(engine.step_transitions) == set(recursive_subclasses(PlanStep))
+    assert set(ActionDefinition.definitions_by_step_type) == set(
+        recursive_subclasses(PlanStep)
+    )
 
 
 @pytest.mark.parametrize(
@@ -918,10 +915,10 @@ def test_robot_tells_the_operator_what_a_guest_wears(
         engine=engine,
         state=guest_state,
         steps=[
-            NavigateToLocationStep(location_name="bedroom_1"),
-            FindPersonStep(person_descriptor="waving person"),
-            FindOutStep(person_name="waving person", feature=PersonFeature.CLOTHING),
-            NavigateToPersonStep(person_name=PersonName.OPERATOR),
+            NavigateToLocationStep(location="bedroom_1"),
+            FindPersonStep(person="waving person"),
+            FindOutStep(person="waving person", feature=PersonFeature.CLOTHING),
+            NavigateToPersonStep(person=PersonName.OPERATOR),
             SayStep(text=SayToken.RESULT),
         ],
         allowed_identifiers=reveal_everything(world_graph=world_graph),
@@ -954,7 +951,7 @@ def test_guest_walks_away_once_met(
     state = run_steps(
         engine=engine,
         state=guest_state,
-        steps=[FindPersonStep(person_descriptor="person pointing to the left")],
+        steps=[FindPersonStep(person="person pointing to the left")],
         allowed_identifiers=reveal_everything(world_graph=world_graph),
     )
 
@@ -970,9 +967,7 @@ def test_guest_walks_away_once_met(
     ("escort", "expected_record", "expected_location"),
     [
         pytest.param(
-            GuideStep(
-                person_name="person wearing an orange coat", destination="bedroom_1"
-            ),
+            GuideStep(person="person wearing an orange coat", destination="bedroom_1"),
             EscortRecord(
                 person_name=GuestName.JANE,
                 action=PlanAction.GUIDE,
@@ -982,7 +977,7 @@ def test_guest_walks_away_once_met(
             id="guide",
         ),
         pytest.param(
-            FollowStep(person_name="person wearing an orange coat"),
+            FollowStep(person="person wearing an orange coat"),
             EscortRecord(person_name=GuestName.JANE, action=PlanAction.FOLLOW),
             "kitchen_1",
             id="follow without a destination",
@@ -1005,7 +1000,7 @@ def test_escorted_guest_arrives_with_the_robot(
         engine=engine,
         state=guest_state,
         steps=[
-            FindPersonStep(person_descriptor="person wearing an orange coat"),
+            FindPersonStep(person="person wearing an orange coat"),
             escort,
         ],
         allowed_identifiers=reveal_everything(world_graph=world_graph),
@@ -1041,7 +1036,7 @@ def test_robot_counts_the_people_of_its_room(
     state = run_steps(
         engine=engine,
         state=guest_state,
-        steps=[CountPeopleStep(person_descriptor=descriptor)],
+        steps=[CountPeopleStep(person=descriptor)],
         allowed_identifiers=reveal_everything(world_graph=world_graph),
     )
 
@@ -1060,13 +1055,11 @@ def test_found_person_takes_an_object(
         engine=engine,
         state=guest_state,
         steps=[
-            NavigateToLocationStep(location_name="side_table_1"),
-            PickUpStep(object_name="apple_1"),
-            NavigateToLocationStep(location_name="kitchen_1"),
-            FindPersonStep(person_descriptor="person wearing an orange coat"),
-            GiveStep(
-                object_name="apple_1", person_name="person wearing an orange coat"
-            ),
+            NavigateToLocationStep(location="side_table_1"),
+            PickUpStep(item_name="apple_1"),
+            NavigateToLocationStep(location="kitchen_1"),
+            FindPersonStep(person="person wearing an orange coat"),
+            GiveStep(item_name="apple_1", person="person wearing an orange coat"),
         ],
         allowed_identifiers=reveal_everything(world_graph=world_graph),
     )
@@ -1089,8 +1082,8 @@ def test_robot_answers_the_question_of_the_operator(
         engine=engine,
         state=guest_state,
         steps=[
-            NavigateToPersonStep(person_name=PersonName.OPERATOR),
-            AnswerQuestionStep(person_name=PersonName.OPERATOR),
+            NavigateToPersonStep(person=PersonName.OPERATOR),
+            AnswerQuestionStep(person=PersonName.OPERATOR),
         ],
         allowed_identifiers=reveal_everything(world_graph=world_graph),
     )
@@ -1104,7 +1097,7 @@ def test_robot_answers_the_question_of_the_operator(
     [
         pytest.param(
             TruthOracle(),
-            [NavigateToPersonStep(person_name=GuestName.ANGEL)],
+            [NavigateToPersonStep(person=GuestName.ANGEL)],
             set(),
             FailureKind.UNREVEALED_ENTITY,
             id="navigate to a guest the instruction did not name",
@@ -1112,8 +1105,8 @@ def test_robot_answers_the_question_of_the_operator(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToLocationStep(location_name="bedroom_1"),
-                FindPersonStep(person_descriptor="lying person"),
+                NavigateToLocationStep(location="bedroom_1"),
+                FindPersonStep(person="lying person"),
             ],
             set(),
             FailureKind.PERSON_NOT_FOUND,
@@ -1121,7 +1114,7 @@ def test_robot_answers_the_question_of_the_operator(
         ),
         pytest.param(
             BeliefOracle(),
-            [FindPersonStep(person_descriptor="person")],
+            [FindPersonStep(person="person")],
             set(),
             FailureKind.PERSON_NOT_FOUND,
             id="find a guest the map does not show",
@@ -1129,8 +1122,8 @@ def test_robot_answers_the_question_of_the_operator(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToLocationStep(location_name="bedroom_1"),
-                FindPersonStep(person_descriptor="person pointing to the left"),
+                NavigateToLocationStep(location="bedroom_1"),
+                FindPersonStep(person="person pointing to the left"),
             ],
             set(),
             FailureKind.PERSON_NOT_FOUND,
@@ -1139,7 +1132,7 @@ def test_robot_answers_the_question_of_the_operator(
         pytest.param(
             TruthOracle(),
             [
-                FindPersonStep(person_descriptor="person pointing to the left"),
+                FindPersonStep(person="person pointing to the left"),
                 SayStep(text="hello"),
             ],
             set(),
@@ -1149,8 +1142,8 @@ def test_robot_answers_the_question_of_the_operator(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToLocationStep(location_name="bedroom_1"),
-                FindOutStep(person_name="waving person", feature=PersonFeature.NAME),
+                NavigateToLocationStep(location="bedroom_1"),
+                FindOutStep(person="waving person", feature=PersonFeature.NAME),
             ],
             set(),
             FailureKind.UNKNOWN_ENTITY,
@@ -1158,7 +1151,7 @@ def test_robot_answers_the_question_of_the_operator(
         ),
         pytest.param(
             TruthOracle(),
-            [FindOutStep(person_name=GuestName.ANGEL, feature=PersonFeature.NAME)],
+            [FindOutStep(person=GuestName.ANGEL, feature=PersonFeature.NAME)],
             {GuestName.ANGEL},
             FailureKind.WRONG_LOCATION,
             id="find out from afar",
@@ -1166,9 +1159,9 @@ def test_robot_answers_the_question_of_the_operator(
         pytest.param(
             TruthOracle(),
             [
-                FindPersonStep(person_descriptor="person wearing an orange coat"),
+                FindPersonStep(person="person wearing an orange coat"),
                 FindOutStep(
-                    person_name="person wearing an orange coat",
+                    person="person wearing an orange coat",
                     feature=PersonFeature.GESTURE,
                 ),
             ],
@@ -1178,21 +1171,21 @@ def test_robot_answers_the_question_of_the_operator(
         ),
         pytest.param(
             TruthOracle(),
-            [AnswerQuestionStep(person_name=PersonName.OPERATOR)],
+            [AnswerQuestionStep(person=PersonName.OPERATOR)],
             set(),
             FailureKind.WRONG_LOCATION,
             id="answer from afar",
         ),
         pytest.param(
             TruthOracle(),
-            [FollowStep(person_name=GuestName.ANGEL)],
+            [FollowStep(person=GuestName.ANGEL)],
             {GuestName.ANGEL},
             FailureKind.WRONG_LOCATION,
             id="follow from afar",
         ),
         pytest.param(
             TruthOracle(),
-            [GuideStep(person_name=GuestName.ANGEL, destination="kitchen_1")],
+            [GuideStep(person=GuestName.ANGEL, destination="kitchen_1")],
             {GuestName.ANGEL},
             FailureKind.WRONG_LOCATION,
             id="guide from afar",
@@ -1200,8 +1193,8 @@ def test_robot_answers_the_question_of_the_operator(
         pytest.param(
             TruthOracle(),
             [
-                NavigateToPersonStep(person_name=GuestName.ANGEL),
-                GuideStep(person_name=GuestName.ANGEL, destination="garage_1"),
+                NavigateToPersonStep(person=GuestName.ANGEL),
+                GuideStep(person=GuestName.ANGEL, destination="garage_1"),
             ],
             {GuestName.ANGEL, "garage_1"},
             FailureKind.UNREVEALED_ENTITY,
@@ -1311,9 +1304,9 @@ def test_new_search_replaces_the_old_one_for_the_same_words(
         engine=engine,
         state=guest_state,
         steps=[
-            FindPersonStep(person_descriptor="standing person"),
-            NavigateToLocationStep(location_name="bedroom_1"),
-            FindPersonStep(person_descriptor="standing person"),
+            FindPersonStep(person="standing person"),
+            NavigateToLocationStep(location="bedroom_1"),
+            FindPersonStep(person="standing person"),
         ],
         allowed_identifiers=reveal_everything(world_graph=world_graph),
     )
@@ -1335,10 +1328,8 @@ def test_map_follows_a_guided_person(
         engine=engine,
         state=replace(guest_state, believed_people=guest_state.people),
         steps=[
-            FindPersonStep(person_descriptor="person wearing an orange coat"),
-            GuideStep(
-                person_name="person wearing an orange coat", destination="bedroom_1"
-            ),
+            FindPersonStep(person="person wearing an orange coat"),
+            GuideStep(person="person wearing an orange coat", destination="bedroom_1"),
         ],
         allowed_identifiers=reveal_everything(world_graph=world_graph),
     )
@@ -1361,8 +1352,8 @@ def test_person_asked_for_a_feature_hears_the_result(
         engine=engine,
         state=guest_state,
         steps=[
-            NavigateToLocationStep(location_name="desk_1"),
-            FindOutStep(person_name=GuestName.ANGEL, feature=PersonFeature.NAME),
+            NavigateToLocationStep(location="desk_1"),
+            FindOutStep(person=GuestName.ANGEL, feature=PersonFeature.NAME),
             SayStep(text=SayToken.RESULT),
         ],
         allowed_identifiers=reveal_everything(world_graph=world_graph)

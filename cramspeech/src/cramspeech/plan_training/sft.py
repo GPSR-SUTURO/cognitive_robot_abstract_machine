@@ -9,8 +9,6 @@ of its own, as ``cramspeech/README.md`` describes::
 
 from __future__ import annotations
 
-from unsloth import FastLanguageModel
-
 import json
 import logging
 import os
@@ -29,6 +27,7 @@ from transformers import PreTrainedTokenizerBase
 from transformers.trainer_utils import IntervalStrategy, SaveStrategy, SchedulerType
 from trl import SFTConfig, SFTTrainer
 from typing_extensions import Sequence
+from unsloth import FastLanguageModel
 
 from cramspeech.plan_training.command_line import CommandLineSettings
 from cramspeech.plan_training.exceptions import RunDirectoryExists

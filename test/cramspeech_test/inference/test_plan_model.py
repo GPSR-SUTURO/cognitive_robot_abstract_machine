@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from cramspeech.inference.plan_model import PlanModel
-from cramspeech.plan_dataset.dataset import (
+from cramspeech.planning_core.conversation import (
     ChatMessage,
     ChatRole,
     MultiTurnChatFormatter,
@@ -17,9 +17,13 @@ from cramspeech.plan_dataset.dataset import (
     QueryExchange,
     QueryTurn,
 )
-from cramspeech.plan_dataset.exceptions import MalformedPlanStatement
-from cramspeech.plan_dataset.plan_language import InstructionPlan
-from cramspeech.plan_dataset.world import (
+from cramspeech.planning_core.exceptions import (
+    MalformedPlanStatement,
+)
+from cramspeech.planning_core.plan_language import (
+    InstructionPlan,
+)
+from cramspeech.planning_core.world import (
     LocatedSearch,
     ObjectNode,
     PlaceCapability,

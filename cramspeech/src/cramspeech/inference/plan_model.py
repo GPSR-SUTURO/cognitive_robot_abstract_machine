@@ -17,7 +17,7 @@ from krrood.patterns.classproperty import classproperty
 from llama_cpp import Llama, LlamaGrammar
 from typing_extensions import Any, get_args, get_type_hints
 
-from cramspeech.plan_dataset.dataset import (
+from cramspeech.planning_core.conversation import (
     AssistantTurn,
     ChatMarkup,
     ChatMessage,
@@ -32,10 +32,15 @@ from cramspeech.plan_dataset.dataset import (
     ToolCallField,
     ToolName,
 )
-from cramspeech.plan_dataset.exceptions import PlanLanguageError
-from cramspeech.plan_dataset.plan_language import PlanKeyword, PlanStep
-from cramspeech.plan_dataset.planning import InstructionGoal
-from cramspeech.plan_dataset.world import (
+from cramspeech.planning_core.exceptions import (
+    PlanLanguageError,
+)
+from cramspeech.planning_core.plan_language import (
+    InstructionPlan,
+    PlanKeyword,
+    PlanStep,
+)
+from cramspeech.planning_core.world import (
     QuerySignature,
     WorldGraph,
     WorldLookup,
@@ -188,7 +193,7 @@ class AgentTurnGrammar:
             GrammarRule.QUERY_ARGUMENTS: self.query_arguments_rule(),
             GrammarRule.PLAN: (
                 f"{GrammarRule.COMMAND} ({blank_line} {GrammarRule.COMMAND})"
-                f"{{0,{InstructionGoal.maximum_command_count - 1}}}"
+                f"{{0,{InstructionPlan.maximum_command_count - 1}}}"
             ),
             GrammarRule.COMMAND: (
                 f"{GrammarRule.STEP} ({line_feed} {GrammarRule.STEP})"

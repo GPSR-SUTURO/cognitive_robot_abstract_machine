@@ -11,10 +11,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from cramspeech.inference.plan_model import PlanModel
-from cramspeech.plan_dataset.dataset import ChatMessage, ChatRole
 from cramspeech.plan_training.command_line import CommandLineSettings
 from cramspeech.plan_training.evaluation import GeneralQuestionSuite
 from cramspeech.plan_training.training_chats import GeneralChat
+from cramspeech.planning_core.conversation import (
+    ChatMessage,
+    ChatRole,
+)
 
 
 # %% writer

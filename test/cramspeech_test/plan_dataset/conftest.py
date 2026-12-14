@@ -7,8 +7,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
-
-from cramspeech.plan_dataset.domain import (
+from cramspeech.plan_dataset.simulation import (
     ClothingColor,
     ClothingItem,
     GuestName,
@@ -17,8 +16,10 @@ from cramspeech.plan_dataset.domain import (
     PersonState,
     SymbolicState,
 )
-from cramspeech.plan_dataset.plan_language import PersonName
-from cramspeech.plan_dataset.world import (
+from cramspeech.planning_core.plan_language import (
+    PersonName,
+)
+from cramspeech.planning_core.world import (
     ObjectNode,
     PlaceCapability,
     PlaceNode,

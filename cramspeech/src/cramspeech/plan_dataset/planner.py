@@ -1,6 +1,5 @@
 """
-What an instruction asks for, whether a plan text gets it done, and the reward the plan
-earns.
+What an instruction asks for, and the search for its shortest plan.
 """
 
 from __future__ import annotations
@@ -15,10 +14,16 @@ from krrood.adapters.json_serializer import (
     SubclassJSONSerializer,
 )
 from krrood.patterns.classproperty import classproperty
-from typing_extensions import Any, Self
+from typing_extensions import Any, Iterator, Self
 
-from cramspeech.plan_dataset.domain import (
+from cramspeech.plan_dataset.actions import (
+    ActionDefinition,
     ActionTransitionEngine,
+)
+from cramspeech.plan_dataset.exceptions import (
+    GoalSizeOutOfRange,
+)
+from cramspeech.plan_dataset.simulation import (
     BeliefOracle,
     FailureKind,
     ObjectLocation,
@@ -26,34 +31,21 @@ from cramspeech.plan_dataset.domain import (
     SymbolicState,
     TruthOracle,
 )
-from cramspeech.plan_dataset.exceptions import GoalSizeOutOfRange, PlanLanguageError
-from cramspeech.plan_dataset.plan_language import (
-    AnswerQuestionStep,
-    CloseStep,
+from cramspeech.planning_core.exceptions import PlanLanguageError
+from cramspeech.planning_core.plan_language import (
     CommandPlan,
-    CountObjectsStep,
-    CountPeopleStep,
-    FindObjectStep,
-    FindOutStep,
-    FindPersonStep,
-    FollowStep,
-    GiveStep,
-    GuideStep,
     InstructionPlan,
-    NavigateToLocationStep,
-    NavigateToPersonStep,
     ObjectSuperlative,
-    OpenStep,
     PersonFeature,
     PersonName,
-    PickUpStep,
-    PlaceStep,
     PlanAction,
     PlanStep,
-    SayStep,
     SayToken,
 )
-from cramspeech.plan_dataset.world import ObjectNode, WorldGraph
+from cramspeech.planning_core.world import (
+    ObjectNode,
+    WorldGraph,
+)
 
 
 # %% serialization
@@ -225,29 +217,6 @@ class ObjectDeliveredGoal(ObjectMovedGoal):
             state=state,
             object_identifiers=self.object_identifiers,
             location_identifiers=self.person_names,
-        )
-
-
-@dataclass(frozen=True, kw_only=True)
-class ObjectCarriedGoal(GoalAtom):
-    """
-    The robot holds one of the objects at one of the locations.
-    """
-
-    object_identifiers: frozenset[str]
-    """
-    The objects that count.
-    """
-
-    location_identifiers: frozenset[str]
-    """
-    The rooms and places where the robot may stand.
-    """
-
-    def is_reached(self, *, state: SymbolicState) -> bool:
-        return (
-            state.held_object_identifier in self.object_identifiers
-            and state.robot_location in self.location_identifiers
         )
 
 
@@ -574,22 +543,15 @@ class InstructionGoal:
     The goals of the commands in the order they are spoken.
     """
 
-    @classproperty
-    def maximum_command_count(cls) -> int:
-        """
-        The most commands one instruction has.
-        """
-        return 3
-
     def __post_init__(self) -> None:
         """
         :raises GoalSizeOutOfRange: If the instruction has no command or too many.
         """
-        if not 1 <= len(self.commands) <= self.maximum_command_count:
+        if not 1 <= len(self.commands) <= InstructionPlan.maximum_command_count:
             raise GoalSizeOutOfRange(
                 goal_name=type(self).__name__,
                 size=len(self.commands),
-                maximum_size=self.maximum_command_count,
+                maximum_size=InstructionPlan.maximum_command_count,
             )
 
     @property
@@ -776,111 +738,6 @@ class PlanVerifier:
                 for command_goal, states in zip(goal.commands, command_states)
             ),
             command_count=len(goal.commands),
-        )
-
-
-# %% reward
-@dataclass(kw_only=True)
-class PlanRewardScorer:
-    """
-    Turns a verification report into a reward from -1.0 to 1.0.
-
-    The reports fall into intervals that never overlap, so a worse kind of report never
-    beats a better one.
-    """
-
-    unreadable_reward: float = -1.0
-    """
-    The reward for text that is no plan.
-    """
-
-    unrevealed_reward: float = -0.5
-    """
-    The reward for a step that names what the instruction never revealed.
-    """
-
-    failed_step_reward: float = -0.35
-    """
-    The reward for any other step that cannot run.
-    """
-
-    containers_left_open_reward: float = -0.2
-    """
-    The reward for a plan that leaves containers open without being asked to.
-    """
-
-    incomplete_reward_ceiling: float = 0.4
-    """
-    The bound a plan that reaches only some command goals stays below, in proportion to
-    the commands it reaches.
-    """
-
-    highest_success_reward: float = 1.0
-    """
-    The reward for a plan that reaches every goal with no extra step or query.
-    """
-
-    lowest_success_reward: float = 0.65
-    """
-    The reward below which a plan that reaches every goal never falls.
-    """
-
-    extra_step_penalty: float = 0.03
-    """
-    What each step above the optimum costs a successful plan.
-    """
-
-    extra_query_penalty: float = 0.04
-    """
-    What each query above the budget costs a successful plan.
-    """
-
-    @classproperty
-    def clairvoyance_failures(cls) -> frozenset[FailureKind]:
-        """
-        The failures of a step that could only be right by knowing what the robot was
-        never shown.
-        """
-        return frozenset(
-            {FailureKind.UNREVEALED_ENTITY, FailureKind.OBJECT_MAPPED_ELSEWHERE}
-        )
-
-    def score_plan(
-        self,
-        *,
-        report: VerificationReport,
-        optimal_step_count: int,
-        query_count: int,
-        query_budget: int,
-    ) -> float:
-        """
-        :param report: What running the plan showed.
-        :param optimal_step_count: The fewest steps that reach the goal.
-        :param query_count: How many queries the model made while planning.
-        :param query_budget: How many queries the episode allows.
-        :return: The reward of the plan.
-        """
-        if isinstance(report, UnreadablePlan):
-            return self.unreadable_reward
-        if isinstance(report, FailedStep):
-            return (
-                self.unrevealed_reward
-                if report.failure in self.clairvoyance_failures
-                else self.failed_step_reward
-            )
-        if isinstance(report, ContainersLeftOpen):
-            return self.containers_left_open_reward
-        if not report.is_goal_reached:
-            return (
-                self.incomplete_reward_ceiling
-                * report.reached_command_count
-                / report.command_count
-            )
-        return max(
-            self.lowest_success_reward,
-            self.highest_success_reward
-            - self.extra_step_penalty * max(0, report.step_count - optimal_step_count)
-            - self.extra_query_penalty * max(0, query_count - query_budget),
         )
 
 
@@ -1081,78 +938,29 @@ class CommandSearch:
         """
         return any(isinstance(atom, QuestionAnsweredGoal) for atom in self.goal_atoms)
 
-    def candidate_steps(self, *, state: SymbolicState) -> tuple[PlanStep, ...]:
+    def reachable_person_names(self, *, state: SymbolicState) -> list[str]:
+        """
+        :param state: The moment before a step.
+        :return: The people the command mentions and the operator who stand where the
+            robot stands, in a fixed order.
+        """
+        return [
+            person
+            for person in self.person_names
+            if not isinstance(
+                self.engine.reach_person(state=state, words=person), FailureKind
+            )
+        ]
+
+    def candidate_steps(self, *, state: SymbolicState) -> Iterator[PlanStep]:
         """
         :param state: The moment before the step.
-        :return: Every step the vocabulary of the command allows, whether or not it can
-            run, in a fixed order.
+        :return: The steps the vocabulary of the command allows whose preconditions on
+            the hand, the location and the people around do not rule them out, in a
+            fixed order.
         """
-        here = state.robot_location
-        return (
-            *(
-                NavigateToLocationStep(location_name=location)
-                for location in self.location_identifiers
-                if location != here
-            ),
-            *(NavigateToPersonStep(person_name=person) for person in self.person_names),
-            OpenStep(location_name=here),
-            CloseStep(location_name=here),
-            *(FindObjectStep(object_name=name) for name in self.object_names),
-            *(
-                FindObjectStep(
-                    object_name=request.words, superlative=request.superlative
-                )
-                for request in self.object_comparisons
-                if request.location_identifier == here
-            ),
-            *(
-                CountObjectsStep(object_name=request.words)
-                for request in self.object_counts
-                if request.location_identifier == here
-            ),
-            *(
-                FindPersonStep(person_descriptor=name)
-                for name in self.described_person_names
-            ),
-            *(
-                CountPeopleStep(person_descriptor=request.words)
-                for request in self.people_counts
-                if request.location_identifier == here
-            ),
-            *(PickUpStep(object_name=name) for name in self.object_names),
-            *(
-                PlaceStep(object_name=name, location_name=here)
-                for name in self.object_names
-            ),
-            *(
-                GiveStep(object_name=name, person_name=person)
-                for name in self.object_names
-                for person in self.person_names
-            ),
-            *(
-                FindOutStep(person_name=person, feature=feature)
-                for person in self.described_person_names
-                for feature in self.features
-            ),
-            *(SayStep(text=text) for text in self.texts),
-            *(
-                AnswerQuestionStep(person_name=person)
-                for person in self.person_names
-                if self.answers_questions
-            ),
-            *(
-                FollowStep(person_name=person, destination=location)
-                for person in self.person_names
-                for location in (None, *self.location_identifiers)
-                if PlanAction.FOLLOW in self.escort_actions
-            ),
-            *(
-                GuideStep(person_name=person, destination=location)
-                for person in self.person_names
-                for location in self.location_identifiers
-                if PlanAction.GUIDE in self.escort_actions
-            ),
-        )
+        for definition in ActionDefinition.definitions_by_step_type.values():
+            yield from definition.propose_candidates(state=state, search=self)
 
     def containers_to_close(self, *, state: SymbolicState) -> frozenset[str]:
         """

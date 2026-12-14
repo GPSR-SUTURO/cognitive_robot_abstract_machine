@@ -23,6 +23,10 @@ from random import Random
 import numpy as np
 from krrood.code_generation.naming import to_snake_case
 from krrood_spatial_math.spatial_types import Point3
+from semantic_digital_twin.predefined_maps.apartment_environment import (
+    ApartmentEnvironment,
+)
+from semantic_digital_twin.predefined_maps.kitchen_environment import KitchenEnvironment
 from semantic_digital_twin.reasoning.predicates import SupportedBy
 from semantic_digital_twin.robots.robot_parts import EndEffector
 from semantic_digital_twin.semantic_annotations import semantic_annotations
@@ -58,10 +62,6 @@ from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     TumbleDryer,
 )
 from semantic_digital_twin.spatial_computations.raytracer import RayTracer
-from semantic_digital_twin.predefined_maps.apartment_environment import (
-    ApartmentEnvironment,
-)
-from semantic_digital_twin.predefined_maps.kitchen_environment import KitchenEnvironment
 from semantic_digital_twin.world import World
 from semantic_digital_twin.world_description.geometry import VolumetricBoundingBox
 from semantic_digital_twin.world_description.world_entity import (
@@ -72,15 +72,19 @@ from semantic_digital_twin.world_description.world_entity import (
 from semantic_digital_twin.world_source import WorldSource
 from typing_extensions import Any, Iterator, Self
 
-from cramspeech.plan_dataset.commands import CommandCatalog
+from cramspeech.plan_dataset.commands import (
+    CommandCatalog,
+)
 from cramspeech.plan_dataset.dataset import (
     DatasetExporter,
     DatasetSplit,
     EpisodeGenerator,
     SplitSource,
 )
-from cramspeech.plan_dataset.exceptions import UnknownRoomKind
-from cramspeech.plan_dataset.world import (
+from cramspeech.plan_dataset.exceptions import (
+    UnknownRoomKind,
+)
+from cramspeech.planning_core.world import (
     HouseholdItemNode,
     ObjectNode,
     PlaceCapability,

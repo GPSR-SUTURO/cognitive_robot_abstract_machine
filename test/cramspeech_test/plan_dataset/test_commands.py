@@ -5,22 +5,36 @@ The official GPSR and EGPSR commands, written about a world and turned into goal
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import replace
-from itertools import islice, product
+from itertools import product
 from random import Random
 
 import pytest
-
-from cramspeech.plan_dataset.commands import (
+from cramspeech.plan_dataset.command_binder import (
     BoundCommand,
     ChoiceBalance,
     CommandBinder,
-    CommandCatalog,
+    DrawnInstruction,
     InstructionDrawer,
-    SyntheticGoalComposer,
     UtteranceStyle,
 )
-from cramspeech.plan_dataset.domain import (
+from cramspeech.plan_dataset.commands import (
+    CommandCatalog,
+    CommandFamily,
+)
+from cramspeech.plan_dataset.planner import (
+    AStarPlanner,
+    CompletedPlan,
+    EntityFoundGoal,
+    InstructionGoal,
+    ObjectPlacedGoal,
+    PersonEscortedGoal,
+    PlanVerifier,
+    RobotAtGoal,
+    SpeechDeliveredGoal,
+)
+from cramspeech.plan_dataset.simulation import (
     ClothingColor,
     ClothingItem,
     GuestName,
@@ -31,8 +45,9 @@ from cramspeech.plan_dataset.domain import (
     SituationKind,
     SymbolicState,
 )
-from cramspeech.plan_dataset.plan_language import (
+from cramspeech.planning_core.plan_language import (
     AnswerQuestionStep,
+    CloseStep,
     FindObjectStep,
     GiveStep,
     InstructionPlan,
@@ -45,21 +60,12 @@ from cramspeech.plan_dataset.plan_language import (
     SayStep,
     SayToken,
 )
-from cramspeech.plan_dataset.planning import (
-    AStarPlanner,
-    CompletedPlan,
-    EntityFoundGoal,
-    InstructionGoal,
-    ObjectPlacedGoal,
-    PersonEscortedGoal,
-    PlanVerifier,
-    RobotAtGoal,
-    SpeechDeliveredGoal,
-)
-from cramspeech.plan_dataset.world import (
+from cramspeech.planning_core.world import (
     ObjectNode,
     PlaceCapability,
     PlaceNode,
+    RoomKind,
+    RoomNode,
     WorldGraph,
 )
 
@@ -459,6 +465,7 @@ def test_article_fits_the_word_after_it(
         "a knife",
         "an orange",
         "a cup",
+        "a tomato",
     }
 
 
@@ -581,7 +588,7 @@ def test_impossible_request_is_answered_with_cannot_do(
         assert verified_plan(
             world_graph=command_world, state=command_state, command=command
         ).steps == (
-            NavigateToPersonStep(person_name=PersonName.OPERATOR),
+            NavigateToPersonStep(person=PersonName.OPERATOR),
             SayStep(text=SayToken.CANNOT_DO),
         )
 
@@ -616,7 +623,7 @@ def test_missing_object_is_answered_with_not_found(
     assert verified_plan(
         world_graph=command_world, state=state, command=command
     ).steps == (
-        NavigateToPersonStep(person_name=PersonName.OPERATOR),
+        NavigateToPersonStep(person=PersonName.OPERATOR),
         SayStep(text=SayToken.NOT_FOUND),
     )
 
@@ -674,11 +681,11 @@ def test_object_without_a_known_place_is_looked_for_in_the_most_plausible_room(
         assert verified_plan(
             world_graph=world_graph, state=state, command=command
         ).steps == (
-            NavigateToLocationStep(location_name="bedroom_1"),
-            FindObjectStep(object_name="orange"),
-            PickUpStep(object_name="orange"),
-            NavigateToPersonStep(person_name=PersonName.OPERATOR),
-            GiveStep(object_name="orange", person_name=PersonName.OPERATOR),
+            NavigateToLocationStep(location="bedroom_1"),
+            FindObjectStep(item_name="orange"),
+            PickUpStep(item_name="orange"),
+            NavigateToPersonStep(person=PersonName.OPERATOR),
+            GiveStep(item_name="orange", person=PersonName.OPERATOR),
         )
 
 
@@ -827,7 +834,6 @@ def test_composed_command_is_planned_as_one_and_reaches_both_goals(
         state=command_state,
         random_number_generator=Random(0),
     )
-    composer = SyntheticGoalComposer()
     opening = binder.bind_command(path=("openContainer",))
     answering = binder.bind_command(path=("answerMyQuestion",))
     meeting = next(
@@ -837,7 +843,7 @@ def test_composed_command_is_planned_as_one_and_reaches_both_goals(
         )
         if command is not None
     )
-    composed = composer.compose(first=opening, second=answering)
+    composed = opening.compose(second=answering)
     plan = verified_plan(
         world_graph=command_world, state=command_state, command=composed
     )
@@ -845,7 +851,125 @@ def test_composed_command_is_planned_as_one_and_reaches_both_goals(
     assert len(plan.commands) == 1
     assert {OpenStep, AnswerQuestionStep} <= {type(step) for step in plan.steps}
     assert composed.sentence == f"{opening.sentence} and {answering.sentence}"
-    assert composer.compose(first=meeting, second=answering) is None
+    assert meeting.compose(second=answering) is None
+
+
+# %% containers and rooms of one kind
+def test_object_in_a_closed_container_is_taken_between_opening_and_closing_it(
+    catalog: CommandCatalog, command_world: WorldGraph, command_state: SymbolicState
+) -> None:
+    """
+    The tomato inside the closed fridge is named by a take command, and its plan opens
+    the fridge, finds and takes the tomato, and closes the fridge again.
+    """
+    commands = [
+        command
+        for command in bind_commands(
+            catalog=catalog,
+            world_graph=command_world,
+            state=command_state,
+            path=("takeObjFromPlcmt", "deliverObjToMe"),
+            seed_count=200,
+        )
+        if "tomato" in command.sentence
+    ]
+
+    assert commands
+    step_types = [
+        type(step)
+        for step in verified_plan(
+            world_graph=command_world, state=command_state, command=commands[0]
+        ).steps
+    ]
+    opened = step_types.index(OpenStep)
+    assert step_types[opened + 1 : opened + 3] == [FindObjectStep, PickUpStep]
+    assert step_types[opened + 3] is CloseStep
+
+
+@pytest.fixture
+def two_bedroom_world() -> WorldGraph:
+    """
+    :return: Two bedrooms with an apple each and a book only in the second one.
+    """
+    surface = frozenset({PlaceCapability.SUPPORTING_SURFACE})
+    return WorldGraph(
+        world_identifier="two_bedrooms",
+        source_digest="",
+        rooms=(
+            RoomNode(identifier="bedroom_1", kind=RoomKind.BEDROOM),
+            RoomNode(identifier="bedroom_2", kind=RoomKind.BEDROOM),
+        ),
+        places=(
+            PlaceNode(
+                identifier="desk_1",
+                label="desk",
+                room_identifier="bedroom_1",
+                capabilities=surface,
+            ),
+            PlaceNode(
+                identifier="shelf_1",
+                label="shelf",
+                room_identifier="bedroom_2",
+                capabilities=surface,
+            ),
+        ),
+        objects=(
+            ObjectNode(identifier="apple_1", label="apple", place_identifier="desk_1"),
+            ObjectNode(identifier="apple_2", label="apple", place_identifier="shelf_1"),
+            ObjectNode(identifier="book_1", label="book", place_identifier="shelf_1"),
+        ),
+    )
+
+
+def test_room_of_a_repeated_kind_is_named_only_where_the_object_resolves_it(
+    catalog: CommandCatalog, two_bedroom_world: WorldGraph
+) -> None:
+    """
+    Of two bedrooms, the sentence names "the bedroom" only for the book, which one of
+    them holds, never for the apple that both hold.
+    """
+    state = SymbolicState.from_world_graph(
+        world_graph=two_bedroom_world,
+        robot_location="bedroom_1",
+        operator_location="bedroom_1",
+    )
+    commands = bind_commands(
+        catalog=catalog,
+        world_graph=two_bedroom_world,
+        state=state,
+        path=("findObjInRoom", "takeObj", "deliverObjToMe"),
+        seed_count=100,
+    )
+
+    assert commands
+    for command in commands:
+        assert "book" in command.sentence
+        verified_plan(world_graph=two_bedroom_world, state=state, command=command)
+
+
+def test_drawer_draws_paths_of_every_family_in_their_shares(
+    catalog: CommandCatalog,
+) -> None:
+    """
+    The EGPSR paths take part in the draw, and each family splits its share evenly over
+    its paths.
+    """
+    family_shares = {
+        CommandFamily.GPSR: 0.5,
+        CommandFamily.EGPSR: 0.3,
+        CommandFamily.HOUSEHOLD: 0.2,
+    }
+    drawer = InstructionDrawer(
+        catalog=catalog,
+        random_number_generator=Random(0),
+        family_shares=family_shares,
+    )
+
+    for family, share in family_shares.items():
+        paths = catalog.paths_by_family[family]
+        assert {drawer.path_balance.shares[path] for path in paths} == {
+            share / len(paths)
+        }
 
 
 # %% balance
@@ -868,6 +992,28 @@ def test_balance_ranks_the_choice_furthest_below_its_share_first() -> None:
     ]
 
 
+def test_drawn_instruction_counts_for_the_balances_only_once_kept(
+    catalog: CommandCatalog, command_world: WorldGraph
+) -> None:
+    """
+    A draw that the dataset may still throw away, such as a repeated sentence, leaves
+    the balances alone, so that only kept instructions steer the next draws.
+    """
+    drawer = InstructionDrawer(catalog=catalog, random_number_generator=Random(0))
+    drawn_instruction = next(
+        drawn
+        for drawn in (drawer.draw(world_graph=command_world) for _ in range(20))
+        if drawn is not None
+    )
+
+    assert drawer.situation_balance.counts == Counter()
+    drawer.record_kept_instruction(drawn_instruction=drawn_instruction)
+    assert drawer.situation_balance.counts == Counter(
+        {drawn_instruction.situation_kind: 1}
+    )
+    assert drawer.path_balance.counts == Counter(drawn_instruction.command_paths)
+
+
 # %% styles
 def test_styles_write_the_sentence_as_official_polite_or_transcribed() -> None:
     """
@@ -888,7 +1034,25 @@ def test_styles_write_the_sentence_as_official_polite_or_transcribed() -> None:
     ) == ("go to the kitchen then find an apple")
 
 
-# %% stream
+# %% drawing
+def draw_instructions(
+    *, drawer: InstructionDrawer, world_graph: WorldGraph, count: int
+) -> list[DrawnInstruction]:
+    """
+    :param drawer: Draws the instructions.
+    :param world_graph: The world the instructions are about.
+    :param count: How many instructions to keep.
+    :return: The first instructions the drawer draws, each recorded as kept.
+    """
+    instructions: list[DrawnInstruction] = []
+    while len(instructions) < count:
+        drawn_instruction = drawer.draw(world_graph=world_graph)
+        if drawn_instruction is not None:
+            drawer.record_kept_instruction(drawn_instruction=drawn_instruction)
+            instructions.append(drawn_instruction)
+    return instructions
+
+
 def test_stream_yields_only_instructions_the_truth_accepts(
     catalog: CommandCatalog, command_world: WorldGraph
 ) -> None:
@@ -896,7 +1060,7 @@ def test_stream_yields_only_instructions_the_truth_accepts(
     Every drawn instruction has a plan that reaches the goal of each of its commands.
     """
     drawer = InstructionDrawer(catalog=catalog, random_number_generator=Random(0))
-    instructions = list(islice(drawer.stream(world_graph=command_world), 30))
+    instructions = draw_instructions(drawer=drawer, world_graph=command_world, count=30)
 
     assert len(instructions) == 30
     for instruction in instructions:
@@ -925,7 +1089,7 @@ def test_instruction_without_a_query_names_nothing_but_the_operator(
         query_free_share=1.0,
     )
     drawer.command_count_balance = ChoiceBalance.from_equal_shares(choices=[1, 2])
-    instructions = list(islice(drawer.stream(world_graph=command_world), 10))
+    instructions = draw_instructions(drawer=drawer, world_graph=command_world, count=10)
     world_identifiers = {
         *(room.identifier for room in command_world.rooms),
         *(place.identifier for place in command_world.places),

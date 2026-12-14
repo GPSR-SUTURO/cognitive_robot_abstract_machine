@@ -5,8 +5,7 @@ Asking a world graph what is where.
 from __future__ import annotations
 
 import pytest
-
-from cramspeech.plan_dataset.world import (
+from cramspeech.planning_core.world import (
     BulletListFormatter,
     JsonFormatter,
     LocatedSearch,

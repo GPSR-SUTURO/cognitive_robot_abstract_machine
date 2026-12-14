@@ -9,8 +9,6 @@ conversations with its own queries. It needs Unsloth like :mod:`sft`::
 
 from __future__ import annotations
 
-from unsloth import FastLanguageModel
-
 import json
 import logging
 import os
@@ -30,13 +28,13 @@ from transformers import PreTrainedTokenizerBase
 from transformers.trainer_utils import SaveStrategy, SchedulerType
 from trl import GRPOConfig, GRPOTrainer
 from typing_extensions import Any, Callable, Sequence
+from unsloth import FastLanguageModel
 
 from cramspeech.plan_dataset.dataset import (
     DatasetFileName,
     DatasetSplit,
     TaskBundle,
 )
-from cramspeech.plan_dataset.world import QuerySignature, WorldResponseFormat
 from cramspeech.plan_training.command_line import CommandLineSettings
 from cramspeech.plan_training.conversation_rollout import (
     ConversationRolloutRunner,
@@ -52,6 +50,10 @@ from cramspeech.plan_training.sft import (
     TrainingOptimizer,
 )
 from cramspeech.plan_training.training_chats import PlanTurnReward, PlanTurnTask
+from cramspeech.planning_core.world import (
+    QuerySignature,
+    WorldResponseFormat,
+)
 
 
 # %% settings

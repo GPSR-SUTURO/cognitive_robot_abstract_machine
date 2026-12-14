@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import re
 from abc import ABC, abstractmethod
-from dataclasses import Field, MISSING, asdict, dataclass, fields
+from dataclasses import MISSING, Field, asdict, dataclass, fields
 from enum import StrEnum
 
 from krrood.patterns.caching import memoize
@@ -16,7 +16,7 @@ from krrood.patterns.classproperty import classproperty
 from krrood.utils import recursive_subclasses
 from typing_extensions import Any, Self
 
-from cramspeech.plan_dataset.exceptions import (
+from cramspeech.planning_core.exceptions import (
     MalformedPlanStatement,
     PlanLanguageError,
     UnknownPlanStep,
@@ -92,52 +92,6 @@ class PlanAction(StrEnum):
     GUIDE = "guide"
     """
     Escort a person to a destination location.
-    """
-
-
-class PlanFieldName(StrEnum):
-    """
-    The Python dataclass field names used across :class:`PlanStep` subclasses.
-    """
-
-    LOCATION_NAME = "location_name"
-    """
-    The field holding a location identifier or phrase.
-    """
-
-    PERSON_NAME = "person_name"
-    """
-    The field holding a person name or role.
-    """
-
-    PERSON_DESCRIPTOR = "person_descriptor"
-    """
-    The field holding a spoken person description.
-    """
-
-    OBJECT_NAME = "object_name"
-    """
-    The field holding an object identifier or spoken phrase.
-    """
-
-    SUPERLATIVE = "superlative"
-    """
-    The field holding an object comparison attribute.
-    """
-
-    FEATURE = "feature"
-    """
-    The field holding a requested person feature.
-    """
-
-    TEXT = "text"
-    """
-    The field holding spoken text or a speech token.
-    """
-
-    DESTINATION = "destination"
-    """
-    The field holding an escort target location.
     """
 
 
@@ -369,22 +323,16 @@ class PlanStep(ABC):
         The action this step calls.
         """
 
-    @classproperty
-    @memoize
-    def field_keywords(cls) -> dict[PlanFieldName, PlanKeyword]:
+    @staticmethod
+    def keyword_of_field(*, field_name: str) -> PlanKeyword:
         """
-        Mapping from each :class:`PlanStep` field name to its DSL keyword.
+        :param field_name: The name of a field of a step.
+        :return: The keyword the field is written with: the field name itself, apart
+            from the object of a step, whose field avoids the builtin ``object``.
         """
-        return {
-            PlanFieldName.LOCATION_NAME: PlanKeyword.LOCATION,
-            PlanFieldName.PERSON_NAME: PlanKeyword.PERSON,
-            PlanFieldName.PERSON_DESCRIPTOR: PlanKeyword.PERSON,
-            PlanFieldName.OBJECT_NAME: PlanKeyword.OBJECT,
-            PlanFieldName.SUPERLATIVE: PlanKeyword.SUPERLATIVE,
-            PlanFieldName.FEATURE: PlanKeyword.FEATURE,
-            PlanFieldName.TEXT: PlanKeyword.TEXT,
-            PlanFieldName.DESTINATION: PlanKeyword.DESTINATION,
-        }
+        if field_name == "item_name":
+            return PlanKeyword.OBJECT
+        return PlanKeyword(field_name)
 
     @classproperty
     @memoize
@@ -403,7 +351,7 @@ class PlanStep(ABC):
         :return: The dataclass fields keyed by their plan keyword, in call order.
         """
         return {
-            cls.field_keywords[PlanFieldName(step_field.name)]: step_field
+            cls.keyword_of_field(field_name=step_field.name): step_field
             for step_field in fields(cls)
         }
 
@@ -470,7 +418,7 @@ class PlanStep(ABC):
         :return: The non-empty keyword arguments of the call, in call order.
         """
         return {
-            self.field_keywords[PlanFieldName(name)]: value
+            self.keyword_of_field(field_name=name): value
             for name, value in asdict(self).items()
             if value is not None
         }
@@ -583,7 +531,7 @@ class NavigateToLocationStep(PlanStep):
     Drive to a room or a place.
     """
 
-    location_name: str
+    location: str
     """
     The identifier of the room or place.
     """
@@ -599,7 +547,7 @@ class NavigateToPersonStep(PlanStep):
     Drive to where a person is.
     """
 
-    person_name: str
+    person: str
     """
     The name of the person.
     """
@@ -615,7 +563,7 @@ class OpenStep(PlanStep):
     Open a closed container the robot stands at.
     """
 
-    location_name: str
+    location: str
     """
     The identifier of the openable place.
     """
@@ -631,7 +579,7 @@ class CloseStep(PlanStep):
     Close an open container the robot stands at.
     """
 
-    location_name: str
+    location: str
     """
     The identifier of the openable place.
     """
@@ -647,7 +595,7 @@ class FindObjectStep(PlanStep):
     Find a matching object at the robot's current location.
     """
 
-    object_name: str
+    item_name: str
     """
     The object label, identifier, or spoken description to search for.
     """
@@ -668,7 +616,7 @@ class FindPersonStep(PlanStep):
     Find a matching person at the robot's current location.
     """
 
-    person_descriptor: str
+    person: str
     """
     The person name or spoken descriptor to search for.
     """
@@ -684,7 +632,7 @@ class PickUpStep(PlanStep):
     Take an object from the place the robot stands at.
     """
 
-    object_name: str
+    item_name: str
     """
     The identifier or discovered phrase of the object.
     """
@@ -700,12 +648,12 @@ class PlaceStep(PlanStep):
     Place the held object onto or into the place the robot stands at.
     """
 
-    object_name: str
+    item_name: str
     """
     The identifier or discovered phrase of the held object.
     """
 
-    location_name: str
+    location: str
     """
     The identifier of the destination place.
     """
@@ -721,12 +669,12 @@ class GiveStep(PlanStep):
     Hand the held object to a person the robot stands next to.
     """
 
-    object_name: str
+    item_name: str
     """
     The identifier or discovered phrase of the held object.
     """
 
-    person_name: str
+    person: str
     """
     The name or discovered descriptor of the person who receives it.
     """
@@ -742,7 +690,7 @@ class CountObjectsStep(PlanStep):
     Count matching objects at the robot's current location.
     """
 
-    object_name: str
+    item_name: str
     """
     The object label or category phrase to count.
     """
@@ -758,7 +706,7 @@ class CountPeopleStep(PlanStep):
     Count matching people at the robot's current location.
     """
 
-    person_descriptor: str
+    person: str
     """
     The spoken descriptor of people to count.
     """
@@ -774,7 +722,7 @@ class FindOutStep(PlanStep):
     Inspect or ask a feature of a person at the robot's current location.
     """
 
-    person_name: str
+    person: str
     """
     The name or discovered descriptor of the person.
     """
@@ -811,7 +759,7 @@ class AnswerQuestionStep(PlanStep):
     Listen to a question of a person the robot stands next to and answer it.
     """
 
-    person_name: str
+    person: str
     """
     The name or discovered descriptor of the person who asks.
     """
@@ -827,7 +775,7 @@ class FollowStep(PlanStep):
     Follow a person from the robot's current location.
     """
 
-    person_name: str
+    person: str
     """
     The name or discovered descriptor of the person to follow.
     """
@@ -848,7 +796,7 @@ class GuideStep(PlanStep):
     Guide a person from the robot's current location to a destination.
     """
 
-    person_name: str
+    person: str
     """
     The name or discovered descriptor of the person to guide.
     """
@@ -908,6 +856,13 @@ class InstructionPlan:
     """
     The plans of the commands in the order they are spoken.
     """
+
+    @classproperty
+    def maximum_command_count(cls) -> int:
+        """
+        The most commands one instruction has.
+        """
+        return 3
 
     @property
     def steps(self) -> tuple[PlanStep, ...]:

@@ -15,7 +15,7 @@
 #   held_object        the object in the hand of the robot
 #   container          opens or closes a piece of furniture that opens
 #   answer             answers the question of a person
-#   refuse             asks for something the robot cannot do
+#   refusal            asks for something the robot cannot do
 
 words:
   takeVerb: [take, get, grasp, fetch]
@@ -303,11 +303,11 @@ household_templates:
   openSurface:
     text: "open the {plcmtLoc}"
     meanings:
-      - {kind: refuse, location: plcmtLoc}
+      - {kind: refusal, location: plcmtLoc}
   takeFurniture:
     text: "{takeVerb} the {loc}"
     meanings:
-      - {kind: refuse, location: loc}
+      - {kind: refusal, location: loc}
 
 # The patterns that turn a command into a polite request, with the command as {command}.
 polite_requests:

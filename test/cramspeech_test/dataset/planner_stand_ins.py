@@ -7,16 +7,18 @@ from __future__ import annotations
 # %% Imports
 from dataclasses import dataclass
 
-from cramspeech.plan_dataset.dataset import (
+from cramspeech.planning_core.conversation import (
     InstructionPlanner,
     PlanningConversation,
     QuestionAnswerer,
 )
-from cramspeech.plan_dataset.exceptions import (
+from cramspeech.planning_core.exceptions import (
     MalformedPlanStatement,
     PlanLanguageError,
 )
-from cramspeech.plan_dataset.world import WorldGraph
+from cramspeech.planning_core.world import (
+    WorldGraph,
+)
 
 
 # %% Planners

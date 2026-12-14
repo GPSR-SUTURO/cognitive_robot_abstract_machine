@@ -7,12 +7,12 @@ from __future__ import annotations
 import sys
 
 import pytest
-from cramspeech.plan_dataset.exceptions import (
+from cramspeech.planning_core.exceptions import (
     MalformedPlanStatement,
     PlanLanguageError,
     UnknownPlanStep,
 )
-from cramspeech.plan_dataset.plan_language import (
+from cramspeech.planning_core.plan_language import (
     AnswerQuestionStep,
     CloseStep,
     CommandPlan,
@@ -48,45 +48,37 @@ def steps_by_line() -> dict[str, PlanStep]:
         class.
     """
     return {
-        'navigate(location="fridge_1")': NavigateToLocationStep(
-            location_name="fridge_1"
-        ),
-        'navigate(person="operator")': NavigateToPersonStep(
-            person_name=PersonName.OPERATOR
-        ),
-        'open(location="fridge_1")': OpenStep(location_name="fridge_1"),
-        'close(location="fridge_1")': CloseStep(location_name="fridge_1"),
-        'find(object="apple")': FindObjectStep(object_name="apple"),
+        'navigate(location="fridge_1")': NavigateToLocationStep(location="fridge_1"),
+        'navigate(person="operator")': NavigateToPersonStep(person=PersonName.OPERATOR),
+        'open(location="fridge_1")': OpenStep(location="fridge_1"),
+        'close(location="fridge_1")': CloseStep(location="fridge_1"),
+        'find(object="apple")': FindObjectStep(item_name="apple"),
         'find(object="apple", superlative="biggest")': FindObjectStep(
-            object_name="apple", superlative=ObjectSuperlative.BIGGEST
+            item_name="apple", superlative=ObjectSuperlative.BIGGEST
         ),
-        'find(person="waving person")': FindPersonStep(
-            person_descriptor="waving person"
-        ),
-        'pick_up(object="apple_1")': PickUpStep(object_name="apple_1"),
+        'find(person="waving person")': FindPersonStep(person="waving person"),
+        'pick_up(object="apple_1")': PickUpStep(item_name="apple_1"),
         'place(object="apple_1", location="table_1")': PlaceStep(
-            object_name="apple_1", location_name="table_1"
+            item_name="apple_1", location="table_1"
         ),
         'give(object="apple_1", person="operator")': GiveStep(
-            object_name="apple_1", person_name=PersonName.OPERATOR
+            item_name="apple_1", person=PersonName.OPERATOR
         ),
-        'count(object="mug")': CountObjectsStep(object_name="mug"),
-        'count(person="sitting persons")': CountPeopleStep(
-            person_descriptor="sitting persons"
-        ),
+        'count(object="mug")': CountObjectsStep(item_name="mug"),
+        'count(person="sitting persons")': CountPeopleStep(person="sitting persons"),
         'find_out(person="alice", feature="pose")': FindOutStep(
-            person_name="alice", feature=PersonFeature.POSE
+            person="alice", feature=PersonFeature.POSE
         ),
         'say(text="Do you like tea?")': SayStep(text="Do you like tea?"),
         'say(text="<not_found>")': SayStep(text=SayToken.NOT_FOUND),
         'say(text="<cannot_do>")': SayStep(text=SayToken.CANNOT_DO),
-        'answer_question(person="alice")': AnswerQuestionStep(person_name="alice"),
-        'follow(person="alice")': FollowStep(person_name="alice"),
+        'answer_question(person="alice")': AnswerQuestionStep(person="alice"),
+        'follow(person="alice")': FollowStep(person="alice"),
         'follow(person="alice", destination="kitchen_1")': FollowStep(
-            person_name="alice", destination="kitchen_1"
+            person="alice", destination="kitchen_1"
         ),
         'guide(person="alice", destination="bedroom_1")': GuideStep(
-            person_name="alice", destination="bedroom_1"
+            person="alice", destination="bedroom_1"
         ),
     }
 
@@ -216,11 +208,11 @@ def test_commands_are_separated_by_a_blank_line() -> None:
     """
     fetch = CommandPlan(
         steps=(
-            NavigateToLocationStep(location_name="table_1"),
-            PickUpStep(object_name="apple_1"),
+            NavigateToLocationStep(location="table_1"),
+            PickUpStep(item_name="apple_1"),
         )
     )
-    answer = CommandPlan(steps=(AnswerQuestionStep(person_name="alice"),))
+    answer = CommandPlan(steps=(AnswerQuestionStep(person="alice"),))
     plan = InstructionPlan(commands=(fetch, answer))
 
     assert plan.to_python_text() == (

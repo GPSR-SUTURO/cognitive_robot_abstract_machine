@@ -7,15 +7,133 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from cramspeech.plan_dataset.dataset import PlanningConversation, TaskBundle
-from cramspeech.plan_dataset.exceptions import PlanLanguageError
-from cramspeech.plan_dataset.planning import (
+from krrood.patterns.classproperty import classproperty
+
+from cramspeech.plan_dataset.dataset import (
+    TaskBundle,
+)
+from cramspeech.plan_dataset.planner import (
     CompletedPlan,
-    PlanRewardScorer,
+    ContainersLeftOpen,
+    FailedStep,
     PlanVerifier,
     UnreadablePlan,
     VerificationReport,
 )
+from cramspeech.plan_dataset.simulation import (
+    FailureKind,
+)
+from cramspeech.planning_core.conversation import (
+    PlanningConversation,
+)
+from cramspeech.planning_core.exceptions import (
+    PlanLanguageError,
+)
+
+
+# %% reward
+@dataclass(kw_only=True)
+class PlanRewardScorer:
+    """
+    Turns a verification report into a reward from -1.0 to 1.0.
+
+    The reports fall into intervals that never overlap, so a worse kind of report never
+    beats a better one.
+    """
+
+    unreadable_reward: float = -1.0
+    """
+    The reward for text that is no plan.
+    """
+
+    unrevealed_reward: float = -0.5
+    """
+    The reward for a step that names what the instruction never revealed.
+    """
+
+    failed_step_reward: float = -0.35
+    """
+    The reward for any other step that cannot run.
+    """
+
+    containers_left_open_reward: float = -0.2
+    """
+    The reward for a plan that leaves containers open without being asked to.
+    """
+
+    incomplete_reward_ceiling: float = 0.4
+    """
+    The bound a plan that reaches only some command goals stays below, in proportion to
+    the commands it reaches.
+    """
+
+    highest_success_reward: float = 1.0
+    """
+    The reward for a plan that reaches every goal with no extra step or query.
+    """
+
+    lowest_success_reward: float = 0.65
+    """
+    The reward below which a plan that reaches every goal never falls.
+    """
+
+    extra_step_penalty: float = 0.03
+    """
+    What each step above the optimum costs a successful plan.
+    """
+
+    extra_query_penalty: float = 0.04
+    """
+    What each query above the budget costs a successful plan.
+    """
+
+    @classproperty
+    def clairvoyance_failures(cls) -> frozenset[FailureKind]:
+        """
+        The failures of a step that could only be right by knowing what the robot was
+        never shown.
+        """
+        return frozenset(
+            {FailureKind.UNREVEALED_ENTITY, FailureKind.OBJECT_MAPPED_ELSEWHERE}
+        )
+
+    def score_plan(
+        self,
+        *,
+        report: VerificationReport,
+        optimal_step_count: int,
+        query_count: int,
+        query_budget: int,
+    ) -> float:
+        """
+        :param report: What running the plan showed.
+        :param optimal_step_count: The fewest steps that reach the goal.
+        :param query_count: How many queries the model made while planning.
+        :param query_budget: How many queries the episode allows.
+        :return: The reward of the plan.
+        """
+        if isinstance(report, UnreadablePlan):
+            return self.unreadable_reward
+        if isinstance(report, FailedStep):
+            return (
+                self.unrevealed_reward
+                if report.failure in self.clairvoyance_failures
+                else self.failed_step_reward
+            )
+        if isinstance(report, ContainersLeftOpen):
+            return self.containers_left_open_reward
+        if not report.is_goal_reached:
+            return (
+                self.incomplete_reward_ceiling
+                * report.reached_command_count
+                / report.command_count
+            )
+        return max(
+            self.lowest_success_reward,
+            self.highest_success_reward
+            - self.extra_step_penalty * max(0, report.step_count - optimal_step_count)
+            - self.extra_query_penalty * max(0, query_count - query_budget),
+        )
 
 
 # %% conversation scoring

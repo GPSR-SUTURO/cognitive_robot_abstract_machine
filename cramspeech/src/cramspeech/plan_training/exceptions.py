@@ -9,7 +9,9 @@ from pathlib import Path
 
 from krrood.exceptions import DataclassException
 
-from cramspeech.plan_dataset.exceptions import PlanLanguageError
+from cramspeech.planning_core.exceptions import (
+    PlanLanguageError,
+)
 
 
 # %% training data

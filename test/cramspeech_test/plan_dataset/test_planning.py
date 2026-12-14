@@ -8,47 +8,30 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
-
-from cramspeech.plan_dataset.domain import (
+from cramspeech.plan_dataset.actions import (
     ActionTransitionEngine,
-    BeliefOracle,
-    FailureKind,
-    GuestName,
-    PersonGesture,
-    PersonState,
-    SymbolicState,
 )
 from cramspeech.plan_dataset.exceptions import (
     GoalSizeOutOfRange,
-    MalformedPlanStatement,
 )
-from cramspeech.plan_dataset.plan_language import (
-    ObjectSuperlative,
-    PersonFeature,
-    PersonName,
-    PlanAction,
-    SayToken,
-)
-from cramspeech.plan_dataset.planning import (
+from cramspeech.plan_dataset.planner import (
     AStarPlanner,
     CommandGoal,
     CommandSearch,
     CommandVocabulary,
     ComparisonRequest,
     CompletedPlan,
-    CountRequest,
     ContainersLeftOpen,
     ContainerStateGoal,
+    CountRequest,
     EntityFoundGoal,
     FailedStep,
     FeatureFoundOutGoal,
     GoalAtom,
     InstructionGoal,
-    ObjectCarriedGoal,
     ObjectDeliveredGoal,
     ObjectPlacedGoal,
     PersonEscortedGoal,
-    PlanRewardScorer,
     PlanVerifier,
     QuestionAnsweredGoal,
     RobotAtGoal,
@@ -57,7 +40,31 @@ from cramspeech.plan_dataset.planning import (
     UnreadablePlan,
     VerificationReport,
 )
-from cramspeech.plan_dataset.world import ObjectNode, WorldGraph
+from cramspeech.plan_dataset.simulation import (
+    BeliefOracle,
+    FailureKind,
+    GuestName,
+    PersonGesture,
+    PersonState,
+    SymbolicState,
+)
+from cramspeech.plan_training.scoring import (
+    PlanRewardScorer,
+)
+from cramspeech.planning_core.exceptions import (
+    MalformedPlanStatement,
+)
+from cramspeech.planning_core.plan_language import (
+    ObjectSuperlative,
+    PersonFeature,
+    PersonName,
+    PlanAction,
+    SayToken,
+)
+from cramspeech.planning_core.world import (
+    ObjectNode,
+    WorldGraph,
+)
 
 from .conftest import reveal_everything
 
@@ -229,30 +236,6 @@ def completed_single_command(*, plan_text: str, is_reached: bool) -> CompletedPl
             id="object put down instead of given",
         ),
         pytest.param(
-            ObjectCarriedGoal(
-                object_identifiers=names("apple_1"),
-                location_identifiers=names("bedroom_1"),
-            ),
-            write_plan(
-                'navigate(location="side_table_1")',
-                'pick_up(object="apple_1")',
-                'navigate(location="bedroom_1")',
-            ),
-            True,
-            id="target object held at a target location",
-        ),
-        pytest.param(
-            ObjectCarriedGoal(
-                object_identifiers=names("apple_1"),
-                location_identifiers=names("bedroom_1"),
-            ),
-            write_plan(
-                'navigate(location="side_table_1")', 'pick_up(object="apple_1")'
-            ),
-            False,
-            id="target object held at another location",
-        ),
-        pytest.param(
             ContainerStateGoal(container_identifier="fridge_1", is_open=True),
             write_plan('navigate(location="fridge_1")', 'open(location="fridge_1")'),
             True,
@@ -321,17 +304,6 @@ def completed_single_command(*, plan_text: str, is_reached: bool) -> CompletedPl
             write_plan('navigate(person="operator")', 'say(text="hello")'),
             False,
             id="target text said to another listener",
-        ),
-        pytest.param(
-            ObjectCarriedGoal(
-                object_identifiers=names("apple_1"),
-                location_identifiers=names("side_table_1"),
-            ),
-            write_plan(
-                'navigate(location="side_table_1")', 'pick_up(object="knife_1")'
-            ),
-            False,
-            id="another object held at a target location",
         ),
         pytest.param(
             EntityFoundGoal(entity_identifiers=names("tomato_1")),
@@ -900,27 +872,21 @@ def test_second_command_starts_where_the_first_ended(
     start_state: SymbolicState,
 ) -> None:
     """
-    The first block takes the apple, and the second block places it, so each command
+    The first block finds the apple, and the second block places it, so each command
     goal reads the moments of its own block.
     """
     plan_text = write_plan(
         'navigate(location="side_table_1")',
-        'pick_up(object="apple_1")',
+        'find(object="apple_1")',
         "",
+        'pick_up(object="apple_1")',
         'navigate(location="desk_1")',
         'place(object="apple_1", location="desk_1")',
     )
     goal = InstructionGoal(
         commands=(
             CommandGoal(
-                stages=(
-                    (
-                        ObjectCarriedGoal(
-                            object_identifiers=names("apple_1"),
-                            location_identifiers=names("side_table_1"),
-                        ),
-                    ),
-                )
+                stages=((EntityFoundGoal(entity_identifiers=names("apple_1")),),)
             ),
             CommandGoal(
                 stages=(
@@ -943,7 +909,7 @@ def test_second_command_starts_where_the_first_ended(
     )
 
     assert report == CompletedPlan(
-        step_count=4, reached_command_count=2, command_count=2
+        step_count=5, reached_command_count=2, command_count=2
     )
 
 
@@ -1697,8 +1663,8 @@ def test_second_command_is_planned_from_where_the_first_ended(
     start_state: SymbolicState,
 ) -> None:
     """
-    The first command takes the apple and the second places it, so the second plan
-    starts with the apple in the hand.
+    The first command finds the apple and the second places it, so the second plan
+    starts where the first one found the apple.
     """
     vocabulary = CommandVocabulary(
         location_identifiers=names("side_table_1", "desk_1"),
@@ -1707,14 +1673,7 @@ def test_second_command_is_planned_from_where_the_first_ended(
     goal = InstructionGoal(
         commands=(
             CommandGoal(
-                stages=(
-                    (
-                        ObjectCarriedGoal(
-                            object_identifiers=names("apple_1"),
-                            location_identifiers=names("side_table_1"),
-                        ),
-                    ),
-                ),
+                stages=((EntityFoundGoal(entity_identifiers=names("apple_1")),),),
                 vocabulary=vocabulary,
             ),
             CommandGoal(
@@ -1736,9 +1695,9 @@ def test_second_command_is_planned_from_where_the_first_ended(
     )
 
     assert plan.to_python_text() == write_plan(
-        'navigate(location="side_table_1")',
-        'pick_up(object="apple_1")',
+        'find(object="apple_1")',
         "",
+        'pick_up(object="apple_1")',
         'navigate(location="desk_1")',
         'place(object="apple_1", location="desk_1")',
     )

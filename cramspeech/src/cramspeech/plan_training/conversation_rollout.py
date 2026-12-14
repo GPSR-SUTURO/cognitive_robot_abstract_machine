@@ -11,21 +11,28 @@ from dataclasses import dataclass, field
 from typing_extensions import Sequence
 
 from cramspeech.plan_dataset.dataset import (
+    TaskBundle,
+)
+from cramspeech.plan_training.exceptions import QueryTurnLimitReached
+from cramspeech.plan_training.scoring import (
+    ConversationScorer,
+    EpisodeEvaluation,
+)
+from cramspeech.planning_core.conversation import (
     AssistantTurn,
     MultiTurnChatFormatter,
     PlanningConversation,
     PlanTurn,
     QueryExchange,
-    TaskBundle,
 )
-from cramspeech.plan_dataset.exceptions import PlanLanguageError
-from cramspeech.plan_dataset.world import (
+from cramspeech.planning_core.exceptions import (
+    PlanLanguageError,
+)
+from cramspeech.planning_core.world import (
     QuerySignature,
     WorldQueryEngine,
     WorldResponseFormat,
 )
-from cramspeech.plan_training.exceptions import QueryTurnLimitReached
-from cramspeech.plan_training.scoring import ConversationScorer, EpisodeEvaluation
 
 
 # %% language model
@@ -215,7 +222,7 @@ class ConversationRolloutRunner:
         return ConversationRollout(
             episode=episode,
             engine=WorldQueryEngine(
-                world_graph=episode.world_graph,
+                world_graph=state.believed_world_graph(world_graph=episode.world_graph),
                 open_containers=state.open_containers,
                 response_formatter=self.response_format.formatter,
                 revealed_location_identifiers={state.robot_location},
