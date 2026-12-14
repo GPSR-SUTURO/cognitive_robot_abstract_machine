@@ -83,16 +83,46 @@ def steps_by_line() -> dict[str, PlanStep]:
     }
 
 
-@pytest.mark.parametrize(("line", "step"), steps_by_line().items())
+@pytest.mark.parametrize(
+    ("line", "step"),
+    [
+        *steps_by_line().items(),
+        *(
+            (SayStep(text=token).render_call(), SayStep(text=token))
+            for token in SayToken
+        ),
+        (
+            'find(object="apple", superlative="thinnest")',
+            FindObjectStep(item_name="apple", superlative=ObjectSuperlative.THINNEST),
+        ),
+        (
+            'find_out(person="alice", feature="clothing")',
+            FindOutStep(person="alice", feature=PersonFeature.CLOTHING),
+        ),
+    ],
+)
 def test_a_step_is_written_as_its_line_and_read_back_from_it(
     line: str, step: PlanStep
 ) -> None:
     """
     A step and its line of plan text stand for each other, although two steps may share
-    an action name.
+    an action name, and the values of a closed vocabulary come back as its members,
+    which equality to the same text does not show.
     """
+    parsed = PlanStep.parse_call(line=line)
+
     assert step.render_call() == line
-    assert PlanStep.parse_call(line=line) == step
+    assert parsed == step
+    vocabulary = (SayToken, ObjectSuperlative, PersonFeature)
+    assert {
+        name: type(value)
+        for name, value in vars(parsed).items()
+        if name in vars(step) and isinstance(vars(step)[name], vocabulary)
+    } == {
+        name: type(value)
+        for name, value in vars(step).items()
+        if isinstance(value, vocabulary)
+    }
 
 
 def test_every_action_and_every_step_class_has_a_line() -> None:
@@ -106,87 +136,27 @@ def test_every_action_and_every_step_class_has_a_line() -> None:
     assert {type(step) for step in steps} == set(recursive_subclasses(PlanStep))
 
 
-@pytest.mark.parametrize("token", SayToken)
-def test_a_speech_token_is_read_as_its_member(token: SayToken) -> None:
-    """
-    The runtime tells a token from literal words by its type, which equality to the same
-    text does not show.
-    """
-    step = PlanStep.parse_call(line=SayStep(text=token).render_call())
-
-    assert isinstance(step, SayStep)
-    assert step.text is token
-
-
-def test_a_value_of_a_closed_vocabulary_is_read_as_its_member() -> None:
-    """
-    Superlatives and person features are read as enum members instead of text.
-    """
-    find_step = PlanStep.parse_call(line='find(object="apple", superlative="thinnest")')
-    find_out_step = PlanStep.parse_call(
-        line='find_out(person="alice", feature="clothing")'
-    )
-
-    assert isinstance(find_step, FindObjectStep)
-    assert find_step.superlative is ObjectSuperlative.THINNEST
-    assert isinstance(find_out_step, FindOutStep)
-    assert find_out_step.feature is PersonFeature.CLOTHING
-
-
 # %% lines that call no step
 @pytest.mark.parametrize(
     ("line", "expected_error"),
     [
-        pytest.param('dance(location="kitchen_1")', UnknownPlanStep, id="no action"),
-        pytest.param('pick_up(person="operator")', UnknownPlanStep, id="no such call"),
-        pytest.param(
-            'place(location="table_1", object="apple_1")',
-            UnknownPlanStep,
-            id="required keywords swapped",
-        ),
-        pytest.param(
-            'find(superlative="biggest", object="apple")',
-            UnknownPlanStep,
-            id="optional keyword first",
-        ),
-        pytest.param(
-            'navigate(foo="kitchen_1")', MalformedPlanStatement, id="no keyword"
-        ),
-        pytest.param("answer_question()", MalformedPlanStatement, id="no argument"),
-        pytest.param(
-            'give(object="apple_1")', MalformedPlanStatement, id="argument missing"
-        ),
-        pytest.param(
-            'navigate(location="kitchen_1", object="apple_1")',
-            MalformedPlanStatement,
-            id="argument too many",
-        ),
-        pytest.param(
+        ('dance(location="kitchen_1")', UnknownPlanStep),
+        ('pick_up(person="operator")', UnknownPlanStep),
+        ('place(location="table_1", object="apple_1")', UnknownPlanStep),
+        ('find(superlative="biggest", object="apple")', UnknownPlanStep),
+        ('navigate(foo="kitchen_1")', MalformedPlanStatement),
+        ("answer_question()", MalformedPlanStatement),
+        ('give(object="apple_1")', MalformedPlanStatement),
+        ('navigate(location="kitchen_1", object="apple_1")', MalformedPlanStatement),
+        (
             'navigate(location="kitchen_1", location="bedroom_1")',
             MalformedPlanStatement,
-            id="keyword repeated",
         ),
-        pytest.param(
-            'find(object="apple", superlative="fastest")',
-            MalformedPlanStatement,
-            id="value outside its vocabulary",
-        ),
-        pytest.param(
-            "navigate(location=kitchen_1)", MalformedPlanStatement, id="no quotes"
-        ),
-        pytest.param(
-            "navigate(location='kitchen_1')", MalformedPlanStatement, id="single quotes"
-        ),
-        pytest.param(
-            'navigate(location="kitchen_1"',
-            MalformedPlanStatement,
-            id="parenthesis not closed",
-        ),
-        pytest.param(
-            'navigate(location="kitchen_1") trailing',
-            MalformedPlanStatement,
-            id="text after the call",
-        ),
+        ('find(object="apple", superlative="fastest")', MalformedPlanStatement),
+        ("navigate(location=kitchen_1)", MalformedPlanStatement),
+        ("navigate(location='kitchen_1')", MalformedPlanStatement),
+        ('navigate(location="kitchen_1"', MalformedPlanStatement),
+        ('navigate(location="kitchen_1") trailing', MalformedPlanStatement),
     ],
 )
 def test_a_line_that_calls_no_step_is_rejected(
@@ -224,13 +194,12 @@ def test_commands_are_separated_by_a_blank_line() -> None:
     assert InstructionPlan.from_python_text(text=plan.to_python_text()) == plan
 
 
-@pytest.mark.parametrize("first_code_point", range(0, sys.maxunicode + 1, 0x10000))
-def test_every_character_in_a_value_is_read_back(first_code_point: int) -> None:
+def test_every_character_in_a_value_is_read_back() -> None:
     """
     A value may hold any Unicode character, quotes and line separators included, without
     ending its line or its command.
     """
-    characters = "".join(map(chr, range(first_code_point, first_code_point + 0x10000)))
+    characters = "".join(map(chr, range(sys.maxunicode + 1)))
     command = CommandPlan(steps=(SayStep(text=characters), SayStep(text=characters)))
     plan = InstructionPlan(commands=(command, command))
 

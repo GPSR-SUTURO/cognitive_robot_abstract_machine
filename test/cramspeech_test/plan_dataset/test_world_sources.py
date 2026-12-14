@@ -112,29 +112,16 @@ def test_furnished_house_becomes_a_graph_of_rooms_places_and_objects(
             RoomNode(identifier="bathroom_1", kind=RoomKind.BATHROOM),
         ),
         places=(
-            PlaceNode(
-                identifier="floor_1",
-                label="floor",
-                room_identifier="kitchen_1",
-                capabilities=floor,
-            ),
-            PlaceNode(
-                identifier="floor_2",
-                label="floor",
-                room_identifier="living_room_1",
-                capabilities=floor,
-            ),
-            PlaceNode(
-                identifier="floor_3",
-                label="floor",
-                room_identifier="bedroom_1",
-                capabilities=floor,
-            ),
-            PlaceNode(
-                identifier="floor_4",
-                label="floor",
-                room_identifier="bathroom_1",
-                capabilities=floor,
+            *(
+                PlaceNode(
+                    identifier=f"floor_{number}",
+                    label="floor",
+                    room_identifier=room_identifier,
+                    capabilities=floor,
+                )
+                for number, room_identifier in enumerate(
+                    ("kitchen_1", "living_room_1", "bedroom_1", "bathroom_1"), start=1
+                )
             ),
             PlaceNode(
                 identifier="counter_top_1",
@@ -511,38 +498,26 @@ def test_object_is_at_the_furniture_around_or_below_it(
 
 
 @pytest.mark.parametrize(
-    "apple_height",
-    [pytest.param(0.87, id="on a bowl"), pytest.param(0.9, id="above a bowl")],
+    "items",
+    [
+        pytest.param(((Apple, 0.87), (Bowl, 0.77)), id="on a bowl"),
+        pytest.param(((Apple, 0.9), (Bowl, 0.77)), id="above a bowl"),
+        pytest.param(((Apple, 0.8), (Apple, 0.79)), id="overlapping a second apple"),
+    ],
 )
-def test_object_is_where_the_object_below_it_is(apple_height: float) -> None:
+def test_object_is_where_the_object_below_it_is(
+    items: tuple[tuple[type[HasRootBody], float], ...],
+) -> None:
     """
-    The apple touches at most the bowl, and the bowl stands on the table.
+    An object that touches at most another one, or that overlaps it as when perception
+    sees one apple twice, is at the table the other one stands on.
     """
     world = create_furnished_world()
-    for item_class, height in ((Apple, apple_height), (Bowl, 0.77)):
+    for index, (item_class, height) in enumerate(items):
         add_box(
             world=world,
             item_class=item_class,
-            name=item_class.__name__,
-            center=(2, 0, height),
-            size=(0.1, 0.1, 0.1),
-        )
-
-    graph = WorldGraphReader(world=world).read_world_graph(world_identifier="furnished")
-
-    assert [item.place_identifier for item in graph.objects] == ["table_1", "table_1"]
-
-
-def test_objects_that_overlap_above_a_table_are_at_the_table() -> None:
-    """
-    Each apple is straight above the other, as when perception sees one apple twice.
-    """
-    world = create_furnished_world()
-    for name, height in (("apple", 0.8), ("same_apple", 0.79)):
-        add_box(
-            world=world,
-            item_class=Apple,
-            name=name,
+            name=f"{item_class.__name__}_{index}",
             center=(2, 0, height),
             size=(0.1, 0.1, 0.1),
         )
@@ -648,10 +623,18 @@ def put_apple_into_a_gripper(*, world: World) -> None:
     world.move_branch(branch_root=apple.root, new_parent=gripper.tool_frame)
 
 
-def test_object_in_a_gripper_is_held_at_no_place(pr2_world_copy: World) -> None:
+def test_object_in_a_gripper_is_held_at_no_place_and_changes_the_digest(
+    pr2_world_copy: World,
+) -> None:
     """
-    The apple is held instead of lying on the floor below the robot.
+    The apple is held instead of lying on the floor below the robot, and a world in
+    which the robot holds an object is not the same world without it.
     """
+    digest_without_apple = (
+        WorldGraphReader(world=pr2_world_copy)
+        .read_world_graph(world_identifier="pr2")
+        .source_digest
+    )
     put_apple_into_a_gripper(world=pr2_world_copy)
 
     graph = WorldGraphReader(world=pr2_world_copy).read_world_graph(
@@ -667,34 +650,24 @@ def test_object_in_a_gripper_is_held_at_no_place(pr2_world_copy: World) -> None:
             category_labels=apple_type.category_labels,
         ),
     )
-
-
-def test_held_object_changes_the_digest(pr2_world_copy: World) -> None:
-    """
-    A world in which the robot holds an object is not the same world without it.
-    """
-    digest_without_apple = (
-        WorldGraphReader(world=pr2_world_copy)
-        .read_world_graph(world_identifier="pr2")
-        .source_digest
-    )
-    put_apple_into_a_gripper(world=pr2_world_copy)
-
-    graph = WorldGraphReader(world=pr2_world_copy).read_world_graph(
-        world_identifier="pr2"
-    )
-
     assert graph.source_digest != digest_without_apple
 
 
 # %% objects for maps that have none
-def test_map_without_objects_gets_objects_in_plain_sight(
+def test_only_a_map_without_objects_gets_them_in_plain_sight(
     world_graph: WorldGraph,
 ) -> None:
     """
     Objects go onto the table and the desk, never onto the fridge, which opens.
+
+    A map with objects stays as it is, and a map whose furniture all opens stays empty.
     """
     spawner = ObjectSpawner()
+    fridge_only = replace(
+        world_graph,
+        places=(world_graph.places_by_identifier["fridge_1"],),
+        objects=(),
+    )
 
     graph = spawner.spawn_objects(
         world_graph=replace(world_graph, objects=()),
@@ -716,31 +689,15 @@ def test_map_without_objects_gets_objects_in_plain_sight(
         "desk_1",
     }
     assert len(graph.objects_by_identifier) == len(graph.objects)
-
-
-def test_map_with_objects_stays_as_it_is(world_graph: WorldGraph) -> None:
-    """
-    Only a map without any object gets new ones.
-    """
-    graph = ObjectSpawner().spawn_objects(
-        world_graph=world_graph, random_number_generator=Random(0)
+    assert (
+        spawner.spawn_objects(
+            world_graph=world_graph, random_number_generator=Random(0)
+        )
+        is world_graph
     )
-
-    assert graph is world_graph
-
-
-def test_map_whose_furniture_all_opens_stays_empty(world_graph: WorldGraph) -> None:
-    """
-    Objects in a closed fridge would be hidden from the map, so none are put there.
-    """
-    fridge_only = replace(
-        world_graph,
-        places=(world_graph.places_by_identifier["fridge_1"],),
-        objects=(),
+    assert (
+        spawner.spawn_objects(
+            world_graph=fridge_only, random_number_generator=Random(0)
+        )
+        is fridge_only
     )
-
-    graph = ObjectSpawner().spawn_objects(
-        world_graph=fridge_only, random_number_generator=Random(0)
-    )
-
-    assert graph is fridge_only

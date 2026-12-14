@@ -97,13 +97,16 @@ def plan_turn() -> PlanTurn:
     )
 
 
-# %% writing
-def test_tool_calls_are_written_as_the_chat_template_of_qwen_writes_them(
-    query_turn: QueryTurn,
+# %% turns written and read back
+def test_turns_are_written_as_the_chat_template_of_qwen_writes_them(
+    query_turn: QueryTurn, plan_turn: PlanTurn
 ) -> None:
     """
-    Each query is one call of the world query tool with only the filters it sets.
+    Each query is one call of the world query tool with only the filters it sets, and a
+    turn without think tags holds only its plan, even if the model reasoned.
     """
+    thought = PlanTurn(reasoning="The fridge is closed.", plan=plan_turn.plan)
+
     assert query_turn.render_text() == (
         "<tool_call>\n"
         '{"name": "query_world", "arguments": {"room": "kitchen", "capability": "openable"}}\n'
@@ -112,26 +115,19 @@ def test_tool_calls_are_written_as_the_chat_template_of_qwen_writes_them(
         '{"name": "query_world", "arguments": {"object_name": "crème brûlée"}}\n'
         "</tool_call>"
     )
-
-
-def test_reasoning_is_left_out_without_think_tags(plan_turn: PlanTurn) -> None:
-    """
-    A turn without think tags holds only its plan, even if the model reasoned.
-    """
-    thought = PlanTurn(reasoning="The fridge is closed.", plan=plan_turn.plan)
-
     assert thought.render_text() == plan_turn.plan.to_python_text()
 
 
-# %% reading back
 @pytest.mark.parametrize("turn_name", ["query_turn", "plan_turn"])
-def test_turn_without_reasoning_reads_back_to_itself(
+def test_turn_reads_back_to_itself(
     turn_name: str, request: pytest.FixtureRequest
 ) -> None:
     """
-    A turn written without think tags reads back to the same turn, in either format.
+    A turn reads back to itself in either reasoning format, and with its reasoning in
+    think tags.
     """
     turn = request.getfixturevalue(turn_name)
+    thought = replace(turn, reasoning="First the kitchen.\nThen the fridge.")
 
     for reasoning_format in ReasoningFormat:
         assert (
@@ -141,139 +137,12 @@ def test_turn_without_reasoning_reads_back_to_itself(
             )
             == turn
         )
-
-
-@pytest.mark.parametrize("turn_name", ["query_turn", "plan_turn"])
-def test_turn_with_reasoning_reads_back_to_itself(
-    turn_name: str, request: pytest.FixtureRequest
-) -> None:
-    """
-    A turn written with its reasoning in think tags reads back to the same turn.
-    """
-    turn = request.getfixturevalue(turn_name)
-    thought = replace(turn, reasoning="First the kitchen.\nThen the fridge.")
-    text = thought.render_text(reasoning_format=ReasoningFormat.THINK_TAGS)
-
     assert (
-        AssistantTurn.read_text(text=text, reasoning_format=ReasoningFormat.THINK_TAGS)
+        AssistantTurn.read_text(
+            text=thought.render_text(reasoning_format=ReasoningFormat.THINK_TAGS),
+            reasoning_format=ReasoningFormat.THINK_TAGS,
+        )
         == thought
-    )
-
-
-# %% broken text
-@pytest.mark.parametrize(
-    "text",
-    [
-        '<tool_call>\n{"name": "query_world", "arguments": {"room": "kitchen"}}',
-        '<tool_call>\n{"name": "query_world", "arguments": {"room": "kitchen"}}\n</tool>',
-        '<tool_call>\n{"name": "ask_world", "arguments": {"room": "kitchen"}}\n</tool_call>',
-        '<tool_call>\n{"name": "query_world", "arguments": {"color": "red"}}\n</tool_call>',
-        '<tool_call>\n{"name": "query_world", "arguments": {"room": "a", "room": "b"}}\n</tool_call>',
-        '<tool_call>\n{"name": "query_world", "arguments": {"capability": "edible"}}\n</tool_call>',
-        '<tool_call>\n{"name": "query_world", "arguments": {"room": 3}}\n</tool_call>',
-        '<tool_call>\n{"name": "query_world", "arguments": {"room": "kitchen}}\n</tool_call>',
-    ],
-)
-def test_broken_tool_call_is_returned_as_an_error(text: str) -> None:
-    """
-    A tool call that the world query tool does not take is returned, not raised.
-    """
-    assert isinstance(AssistantTurn.read_text(text=text), MalformedToolCall)
-
-
-@pytest.mark.parametrize(
-    "text, reasoning_format",
-    [
-        ("", ReasoningFormat.NONE),
-        ('navigate(location="fridge_1"', ReasoningFormat.NONE),
-        (
-            '<think>\nThe fridge.\n</think>\nnavigate(location="fridge_1")',
-            ReasoningFormat.NONE,
-        ),
-        (
-            '<think>\nThe fridge.\nnavigate(location="fridge_1")',
-            ReasoningFormat.THINK_TAGS,
-        ),
-    ],
-)
-def test_broken_plan_is_returned_as_an_error(
-    text: str, reasoning_format: ReasoningFormat
-) -> None:
-    """
-    Text that is neither tool calls nor a plan after the allowed reasoning is returned,
-    not raised.
-    """
-    result = AssistantTurn.read_text(text=text, reasoning_format=reasoning_format)
-
-    assert isinstance(result, MalformedPlanStatement)
-
-
-# %% chat format
-def test_conversation_is_written_as_the_chat_template_of_qwen_writes_it(
-    query_turn: QueryTurn, plan_turn: PlanTurn
-) -> None:
-    """
-    The first user message names where the robot stands, the answers to the calls of one
-    turn share one user message, and the reasoning stands in front of the calls and the
-    plan.
-    """
-    conversation = PlanningConversation(
-        instruction="Open the fridge.",
-        robot_location="kitchen_1",
-        exchanges=(
-            QueryExchange(
-                turn=replace(query_turn, reasoning="Where is it?"),
-                responses=("kitchen_1: fridge_1 [closed]", "No place matches."),
-            ),
-        ),
-        plan_turn=plan_turn,
-    )
-    formatter = MultiTurnChatFormatter(
-        system_prompt="Plan.", reasoning_format=ReasoningFormat.THINK_TAGS
-    )
-
-    assert formatter.render_conversation(conversation=conversation) == (
-        "<|im_start|>system\nPlan.<|im_end|>\n"
-        "<|im_start|>user\nRobot location: kitchen_1\nOpen the fridge.<|im_end|>\n"
-        "<|im_start|>assistant\n<think>\nWhere is it?\n</think>\n"
-        f"{query_turn.render_text()}<|im_end|>\n"
-        "<|im_start|>user\n"
-        "<tool_response>\nkitchen_1: fridge_1 [closed]\n</tool_response>\n"
-        "<tool_response>\nNo place matches.\n</tool_response><|im_end|>\n"
-        f"<|im_start|>assistant\n{plan_turn.render_text()}<|im_end|>\n"
-    )
-
-
-def test_only_the_assistant_turns_are_learned(
-    query_turn: QueryTurn, plan_turn: PlanTurn
-) -> None:
-    """
-    Training learns the text and the end tag of every assistant turn, and no token of
-    the instruction or of a tool answer.
-    """
-    conversation = PlanningConversation(
-        instruction="Open the fridge.",
-        robot_location="kitchen_1",
-        exchanges=(
-            QueryExchange(
-                turn=query_turn,
-                responses=("kitchen_1: fridge_1 [closed]", "No place matches."),
-            ),
-        ),
-        plan_turn=plan_turn,
-    )
-    formatter = MultiTurnChatFormatter()
-
-    parts = formatter.render_parts(
-        messages=formatter.conversation_messages(conversation=conversation)
-    )
-
-    assert [part.text for part in parts if part.is_learned] == [
-        f"{query_turn.render_text()}{ChatMarkup.MESSAGE_END}",
-        f"{plan_turn.render_text()}{ChatMarkup.MESSAGE_END}",
-    ]
-    assert "".join(part.text for part in parts) == formatter.render_conversation(
-        conversation=conversation
     )
 
 
@@ -289,7 +158,156 @@ def test_search_call_reads_back_to_itself() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("text", "reasoning_format", "error_type"),
+    [
+        pytest.param(text, ReasoningFormat.NONE, MalformedToolCall, id=f"call {index}")
+        for index, text in enumerate(
+            [
+                '<tool_call>\n{"name": "query_world", "arguments": {"room": "kitchen"}}',
+                '<tool_call>\n{"name": "query_world", "arguments": {"room": "kitchen"}}\n</tool>',
+                '<tool_call>\n{"name": "ask_world", "arguments": {"room": "kitchen"}}\n</tool_call>',
+                '<tool_call>\n{"name": "query_world", "arguments": {"color": "red"}}\n</tool_call>',
+                '<tool_call>\n{"name": "query_world", "arguments": {"room": "a", "room": "b"}}\n</tool_call>',
+                '<tool_call>\n{"name": "query_world", "arguments": {"capability": "edible"}}\n</tool_call>',
+                '<tool_call>\n{"name": "query_world", "arguments": {"room": 3}}\n</tool_call>',
+                '<tool_call>\n{"name": "query_world", "arguments": {"room": "kitchen}}\n</tool_call>',
+            ]
+        )
+    ]
+    + [
+        pytest.param("", ReasoningFormat.NONE, MalformedPlanStatement, id="empty"),
+        pytest.param(
+            'navigate(location="fridge_1"',
+            ReasoningFormat.NONE,
+            MalformedPlanStatement,
+            id="open bracket",
+        ),
+        pytest.param(
+            '<think>\nThe fridge.\n</think>\nnavigate(location="fridge_1")',
+            ReasoningFormat.NONE,
+            MalformedPlanStatement,
+            id="think tags not allowed",
+        ),
+        pytest.param(
+            '<think>\nThe fridge.\nnavigate(location="fridge_1")',
+            ReasoningFormat.THINK_TAGS,
+            MalformedPlanStatement,
+            id="think tag not closed",
+        ),
+    ],
+)
+def test_broken_text_is_returned_as_an_error(
+    text: str, reasoning_format: ReasoningFormat, error_type: type
+) -> None:
+    """
+    A tool call that the world query tool does not take, and text that is neither tool
+    calls nor a plan after the allowed reasoning, are returned, not raised.
+    """
+    assert isinstance(
+        AssistantTurn.read_text(text=text, reasoning_format=reasoning_format),
+        error_type,
+    )
+
+
+# %% chat format
+def test_conversation_is_written_in_the_chat_format_of_qwen_and_only_assistant_turns_are_learned(
+    query_turn: QueryTurn, plan_turn: PlanTurn
+) -> None:
+    """
+    The answers to the calls of one turn share one user message, and the reasoning
+    stands in front of the calls and the plan.
+
+    Training learns the text and the end tag of every assistant turn, and no token of
+    the instruction or of a tool answer.
+    """
+    responses = ("kitchen_1: fridge_1 [closed]", "No place matches.")
+    conversation = PlanningConversation(
+        instruction="Open the fridge.",
+        robot_location="kitchen_1",
+        exchanges=(
+            QueryExchange(
+                turn=replace(query_turn, reasoning="Where is it?"), responses=responses
+            ),
+        ),
+        plan_turn=plan_turn,
+    )
+    formatter = MultiTurnChatFormatter(
+        system_prompt="Plan.", reasoning_format=ReasoningFormat.THINK_TAGS
+    )
+    unreasoned = replace(
+        conversation,
+        exchanges=(QueryExchange(turn=query_turn, responses=responses),),
+    )
+    plain_formatter = MultiTurnChatFormatter()
+    parts = plain_formatter.render_parts(
+        messages=plain_formatter.conversation_messages(conversation=unreasoned)
+    )
+
+    assert formatter.render_conversation(conversation=conversation) == (
+        "<|im_start|>system\nPlan.<|im_end|>\n"
+        "<|im_start|>user\nRobot location: kitchen_1\nOpen the fridge.<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\nWhere is it?\n</think>\n"
+        f"{query_turn.render_text()}<|im_end|>\n"
+        "<|im_start|>user\n"
+        "<tool_response>\nkitchen_1: fridge_1 [closed]\n</tool_response>\n"
+        "<tool_response>\nNo place matches.\n</tool_response><|im_end|>\n"
+        f"<|im_start|>assistant\n{plan_turn.render_text()}<|im_end|>\n"
+    )
+    assert [part.text for part in parts if part.is_learned] == [
+        f"{query_turn.render_text()}{ChatMarkup.MESSAGE_END}",
+        f"{plan_turn.render_text()}{ChatMarkup.MESSAGE_END}",
+    ]
+    assert "".join(part.text for part in parts) == plain_formatter.render_conversation(
+        conversation=unreasoned
+    )
+
+
 # %% oracle
+def drawn_instruction_of(
+    *,
+    world_graph: WorldGraph,
+    state: SymbolicState,
+    sentence: str,
+    plan_text: str,
+    target_identifier: str,
+    situation_kind: SituationKind,
+) -> DrawnInstruction:
+    """
+    :param world_graph: A world.
+    :param state: The truth of the episode.
+    :param sentence: The instruction.
+    :param plan_text: The plan of the instruction.
+    :param target_identifier: Where the one command of the instruction wants the robot.
+    :param situation_kind: The situation of the episode.
+    :return: An instruction that needs the world and whose plan is the text.
+    """
+    return DrawnInstruction(
+        sentence=sentence,
+        goal=InstructionGoal(
+            commands=(
+                CommandGoal(
+                    stages=(
+                        (
+                            RobotAtGoal(
+                                target_identifiers=frozenset({target_identifier})
+                            ),
+                        ),
+                    )
+                ),
+            )
+        ),
+        state=state,
+        allowed_identifiers=reveal_everything(world_graph=world_graph),
+        plan=InstructionPlan.from_python_text(text=plan_text),
+        situation_kind=situation_kind,
+        style=UtteranceStyle.OFFICIAL,
+        command_paths=(),
+        composed_command_count=0,
+        needs_world_query=True,
+    )
+
+
 def test_oracle_asks_for_each_location_before_the_plan_names_it(
     world_graph: WorldGraph, start_state: SymbolicState
 ) -> None:
@@ -297,29 +315,14 @@ def test_oracle_asks_for_each_location_before_the_plan_names_it(
     The oracle asks for the object the plan looks for where it does, for furniture by
     its type, and not for a room an answer already named or the robot stands in.
     """
-    plan = InstructionPlan.from_python_text(
-        text='navigate(location="side_table_1")\nfind(object="apple")\n'
-        'navigate(location="desk_1")\nnavigate(location="kitchen_1")'
-    )
-    drawn_instruction = DrawnInstruction(
-        sentence="Find an apple, go to the desk and come back to the kitchen.",
-        goal=InstructionGoal(
-            commands=(
-                CommandGoal(
-                    stages=(
-                        (RobotAtGoal(target_identifiers=frozenset({"kitchen_1"})),),
-                    )
-                ),
-            )
-        ),
+    drawn_instruction = drawn_instruction_of(
+        world_graph=world_graph,
         state=start_state,
-        allowed_identifiers=reveal_everything(world_graph=world_graph),
-        plan=plan,
+        sentence="Find an apple, go to the desk and come back to the kitchen.",
+        plan_text='navigate(location="side_table_1")\nfind(object="apple")\n'
+        'navigate(location="desk_1")\nnavigate(location="kitchen_1")',
+        target_identifier="kitchen_1",
         situation_kind=SituationKind.CLEAN_MAP,
-        style=UtteranceStyle.OFFICIAL,
-        command_paths=(),
-        composed_command_count=0,
-        needs_world_query=True,
     )
     queries = (WorldQuery(object_name="apple"), WorldQuery(place="desk"))
     engine = WorldQueryEngine(world_graph=world_graph)
@@ -336,7 +339,7 @@ def test_oracle_asks_for_each_location_before_the_plan_names_it(
             )
             for query in queries
         ),
-        plan_turn=PlanTurn(plan=plan),
+        plan_turn=PlanTurn(plan=drawn_instruction.plan),
     )
 
 
@@ -356,28 +359,14 @@ def test_oracle_shows_the_map_as_the_robot_believes_it(
         believed_object_locations=start_state.believed_object_locations
         - {apple, knife},
     )
-    drawn_instruction = DrawnInstruction(
-        sentence="Bring me the apple.",
-        goal=InstructionGoal(
-            commands=(
-                CommandGoal(
-                    stages=(
-                        (RobotAtGoal(target_identifiers=frozenset({"side_table_1"})),),
-                    )
-                ),
-            )
-        ),
+    drawn_instruction = drawn_instruction_of(
+        world_graph=world_graph,
         state=state,
-        allowed_identifiers=reveal_everything(world_graph=world_graph),
-        plan=InstructionPlan.from_python_text(
-            text='navigate(location="side_table_1")\nnavigate(person="operator")\n'
-            'give(object="apple_1", person="operator")'
-        ),
+        sentence="Bring me the apple.",
+        plan_text='navigate(location="side_table_1")\nnavigate(person="operator")\n'
+        'give(object="apple_1", person="operator")',
+        target_identifier="side_table_1",
         situation_kind=SituationKind.ROBOT_HOLDING_OBJECT,
-        style=UtteranceStyle.OFFICIAL,
-        command_paths=(),
-        composed_command_count=0,
-        needs_world_query=True,
     )
 
     conversation = OracleTrajectoryBuilder(world_graph=world_graph).build_conversation(
@@ -400,28 +389,13 @@ def test_oracle_searches_by_word_and_answers_in_json(
     With the other signature the oracle asks for the same words, and its answers come in
     the chosen format.
     """
-    plan = InstructionPlan.from_python_text(
-        text='navigate(location="side_table_1")\nfind(object="apple")'
-    )
-    drawn_instruction = DrawnInstruction(
-        sentence="Find an apple.",
-        goal=InstructionGoal(
-            commands=(
-                CommandGoal(
-                    stages=(
-                        (RobotAtGoal(target_identifiers=frozenset({"side_table_1"})),),
-                    )
-                ),
-            )
-        ),
+    drawn_instruction = drawn_instruction_of(
+        world_graph=world_graph,
         state=start_state,
-        allowed_identifiers=reveal_everything(world_graph=world_graph),
-        plan=plan,
+        sentence="Find an apple.",
+        plan_text='navigate(location="side_table_1")\nfind(object="apple")',
+        target_identifier="side_table_1",
         situation_kind=SituationKind.CLEAN_MAP,
-        style=UtteranceStyle.OFFICIAL,
-        command_paths=(),
-        composed_command_count=0,
-        needs_world_query=True,
     )
     query = LocatedSearch(query="apple")
 
@@ -551,10 +525,13 @@ def test_no_world_and_no_instruction_crosses_a_split(
     } & {episode.drawn_instruction.sentence.casefold() for episode in validation}
 
 
-def test_instruction_of_another_split_is_drawn_again(
-    catalog: CommandCatalog, command_world: WorldGraph
+def test_episodes_read_back_to_themselves_and_skip_an_instruction_of_another_split(
+    catalog: CommandCatalog, command_world: WorldGraph, tmp_path: Path
 ) -> None:
     """
+    Every episode read from its line equals the episode written, its goal and state
+    included.
+
     A split that draws an instruction another split already holds passes it over and
     draws another one.
     """
@@ -564,6 +541,10 @@ def test_instruction_of_another_split_is_drawn_again(
     first = EpisodeGenerator(catalog=catalog, seed=0).generate_split(
         split=DatasetSplit.TRAIN, world_graphs=worlds, episode_count=4
     )
+    path = tmp_path / f"{DatasetSplit.TRAIN}{DatasetFileName.EPISODE_SUFFIX}"
+    path.write_text(
+        "".join(episode.to_json_line() for episode in first), encoding="utf-8"
+    )
     sentences = {episode.drawn_instruction.sentence.casefold() for episode in first}
     repeated = EpisodeGenerator(
         catalog=catalog,
@@ -571,31 +552,10 @@ def test_instruction_of_another_split_is_drawn_again(
         split_by_instruction=dict.fromkeys(sentences, DatasetSplit.VALIDATION),
     ).generate_split(split=DatasetSplit.TRAIN, world_graphs=worlds, episode_count=4)
 
+    assert TaskBundle.read_json_lines(path=path) == first
     assert not sentences & {
         episode.drawn_instruction.sentence.casefold() for episode in repeated
     }
-
-
-def test_episodes_read_back_to_themselves(
-    catalog: CommandCatalog, command_world: WorldGraph, tmp_path: Path
-) -> None:
-    """
-    Every episode read from its line equals the episode written, its goal and state
-    included.
-    """
-    episodes = EpisodeGenerator(catalog=catalog, seed=0).generate_split(
-        split=DatasetSplit.TRAIN,
-        world_graphs=[
-            copy_world(world_graph=command_world, number=number) for number in range(3)
-        ],
-        episode_count=6,
-    )
-    path = tmp_path / f"{DatasetSplit.TRAIN}{DatasetFileName.EPISODE_SUFFIX}"
-    path.write_text(
-        "".join(episode.to_json_line() for episode in episodes), encoding="utf-8"
-    )
-
-    assert TaskBundle.read_json_lines(path=path) == episodes
 
 
 def test_split_with_too_few_worlds_raises(
