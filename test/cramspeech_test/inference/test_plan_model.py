@@ -4,10 +4,16 @@ What the plan model makes of the turns its language model writes for an instruct
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
-from cramspeech.inference.plan_model import AgentTurnGrammar, PlanModel
+from cramspeech.inference import plan_model
+from cramspeech.inference.plan_model import (
+    AgentTurnGrammar,
+    ComputeDevice,
+    PlanModel,
+)
 from llama_cpp import LlamaGrammar
 from cramspeech.planning_core.conversation import (
     ChatMessage,
@@ -213,3 +219,36 @@ def test_question_is_asked_without_the_planning_header() -> None:
             ]
         )
     ]
+
+
+# %% graphics card
+@pytest.mark.parametrize(
+    ("device", "supports_graphics_card", "warning_count"),
+    [
+        pytest.param(ComputeDevice.GPU, False, 1, id="wanted and missing"),
+        pytest.param(ComputeDevice.GPU, True, 0, id="wanted and there"),
+        pytest.param(ComputeDevice.CPU, False, 0, id="not wanted"),
+    ],
+)
+def test_model_warns_when_it_cannot_use_the_graphics_card(
+    device: ComputeDevice,
+    supports_graphics_card: bool,
+    warning_count: int,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    A llama.cpp built for the CPU runs a model slowly without saying so, so loading the
+    model warns if the graphics card was wanted.
+    """
+    monkeypatch.setattr(plan_model, "Llama", lambda **settings: None)
+    monkeypatch.setattr(
+        plan_model, "llama_supports_gpu_offload", lambda: supports_graphics_card
+    )
+
+    PlanModel(model_path=Path("plan.gguf"), device=device).language_model
+
+    assert (
+        len([record for record in caplog.records if record.levelno == logging.WARNING])
+        == warning_count
+    )
