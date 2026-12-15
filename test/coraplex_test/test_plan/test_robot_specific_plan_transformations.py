@@ -251,6 +251,16 @@ def test_the_base_pose_threshold_defaults_to_the_one_of_the_differential_drive_g
     assert navigation_to(world).threshold == (DifferentialDriveBaseGoal.threshold)
 
 
+def test_a_planned_path_counts_as_arrived_further_from_its_poses_than_a_straight_drive() -> (
+    None
+):
+    """
+    A navigation along a planned path, which a localized real base reaches only to a few
+    centimeters, takes a looser threshold than a straight drive.
+    """
+    assert PathPlanningNavigateAction.threshold > NavigateAction.threshold
+
+
 def test_stretch_drives_every_leg_of_a_path_with_its_differential_drive(
     stretch_apartment_context,
 ) -> None:

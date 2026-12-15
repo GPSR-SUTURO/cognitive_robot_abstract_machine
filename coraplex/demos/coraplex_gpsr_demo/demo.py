@@ -204,7 +204,7 @@ class SceneFile(PathEnumeration):
     BOWL = OBJECTS / "bowl.stl"
     """The mesh of the bowl."""
 
-    CUP = OBJECTS / "jeroen_cup_centered.stl"
+    CUP = OBJECTS / "jeroen_cup.stl"
     """The mesh of the cup."""
 
     SPOON = OBJECTS / "spoon.stl"
@@ -971,7 +971,7 @@ class InstructionPointDemonstration(GeneratedCommandDemonstration):
         self.execute_statechart(world, self.build_drive_to_instruction_point)
         self.instruction = self.receive_instruction()
         self.json_plan = json.dumps(
-            self.plan_model.write_plans(self.instruction).to_json()
+            self.plan_model.write_plans(instruction=self.instruction).to_json()
         )
         logging.getLogger(__name__).info(
             "Generated plan for %r: %s", self.instruction, self.json_plan
@@ -1005,11 +1005,11 @@ class InstructionPointDemonstration(GeneratedCommandDemonstration):
 
 
 def main(
-    uses_real_robot: bool = False,
+    uses_real_robot: bool = True,
     headless: bool = False,
     perceives: bool = True,
     instruction: str | None = None,
-    plan_model_path: Path = Path("/home/hanna/SUTURO_Master/nlp_llm/plan-q4.gguf"), # /home/hanna/SUTURO_Master/nlp_llm/ # /home/suturo/Downloads
+    plan_model_path: Path = Path("/home/suturo/Downloads/plan-q4.gguf"), # /home/hanna/SUTURO_Master/nlp_llm/ # /home/suturo/Downloads
     listening_timeout: float = 30.0,
 ) -> World:
     """Run the demonstration, in which the robot receives its instruction at the
