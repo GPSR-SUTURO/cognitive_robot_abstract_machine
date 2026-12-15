@@ -7,13 +7,14 @@ it has seen.
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 from functools import cached_property
 from pathlib import Path
 
 from krrood.patterns.classproperty import classproperty
-from llama_cpp import Llama, LlamaGrammar
+from llama_cpp import Llama, LlamaGrammar, llama_supports_gpu_offload
 
 from cramspeech.planning_core.conversation import (
     AssistantTurn,
@@ -342,8 +343,14 @@ class PlanModel(InstructionPlanner, QuestionAnswerer):
     @cached_property
     def language_model(self) -> Llama:
         """
-        :return: The loaded model.
+        :return: The loaded model, with a warning in the log if it runs on the CPU
+            although :attr:`device` is the graphics card.
         """
+        if self.device is ComputeDevice.GPU and not llama_supports_gpu_offload():
+            logging.getLogger(__name__).warning(
+                "llama-cpp-python was installed without graphics card support, so the "
+                "model runs on the CPU. The README of cramspeech says how to rebuild it."
+            )
         return Llama(
             model_path=str(self.model_path),
             n_gpu_layers=self.device,
