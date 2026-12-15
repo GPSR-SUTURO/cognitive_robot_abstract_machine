@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from typing_extensions import Self
+from typing_extensions import Iterable, Self
 
 from krrood.entity_query_language.factories import a, variable_from, variable
 from coraplex.datastructures.enums import ReachFraction
@@ -211,6 +211,42 @@ class MoveAndPlaceAction(SequentialAction):
                 look_at=LookAtAction(look_target=goal_pose),
             ),
             place=place_type(arm=arm, graspable=graspable, goal_pose=goal_pose),
+        )
+
+    @classmethod
+    def from_standing_position_and_goal_poses(
+        cls,
+        *,
+        standing_position: Pose2D,
+        graspable: IsGraspable,
+        goal_poses: Iterable[Pose],
+        look_target: Pose,
+        arm: Arm,
+    ) -> Match:
+        """
+        :param standing_position: Where the robot stands while placing.
+        :param graspable: The object to put down.
+        :param goal_poses: Where the object may be put down, the one to try first first;
+            drawn from once the place is grounded, when the plan reaches it.
+        :param look_target: What the robot faces and looks at before placing.
+        :param arm: The arm that holds the object.
+        :return: The step placing the object from ``standing_position`` at the first of
+            ``goal_poses`` at which the place succeeds.
+        """
+        return a(cls)(
+            carry=a(CarryAction)(
+                navigate=a(NavigateAction)(planar_goal_pose=standing_position),
+                holding_arms=[arm],
+            ),
+            face_and_look_at=a(FaceAndLookAtAction)(
+                face_at=a(FaceAtAction)(look_target=look_target),
+                look_at=a(LookAtAction)(look_target=look_target),
+            ),
+            place=a(PlaceAction)(
+                arm=arm,
+                graspable=graspable,
+                goal_pose=variable(Pose, domain=goal_poses),
+            ),
         )
 
     def create_steps(self) -> list[StatechartNode]:
@@ -465,7 +501,7 @@ class ManipulationAtStandingPoseAction(SequentialAction):
     object down.
     """
 
-    manipulation: Action
+    manipulation: Action | Match
     """
     What the robot does with its arm once it stands at :attr:`standing_pose`, starting
     with driving there.

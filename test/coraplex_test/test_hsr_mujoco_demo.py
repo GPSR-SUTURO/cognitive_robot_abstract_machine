@@ -1,6 +1,6 @@
 """
-Tests for the HSR carrying a milk carton from a counter to a table in MuJoCo, which is
-held by friction alone.
+Tests for the HSR carrying objects from a counter to a table in MuJoCo, which are held
+by friction alone.
 """
 
 from __future__ import annotations
@@ -13,7 +13,10 @@ from types import ModuleType
 import pytest
 
 from semantic_digital_twin.robots.hsrb import HSRB
-from semantic_digital_twin.semantic_annotations.semantic_annotations import Milk
+from semantic_digital_twin.semantic_annotations.semantic_annotations import (
+    DishwasherTab,
+    Milk,
+)
 
 from ..pytest_environment import runs_in_continuous_integration
 
@@ -27,13 +30,14 @@ pytestmark = [
     ),
 ]
 
-# %% the demo, loaded from its folder
+# %% the demos, loaded from their folder
 
 
-@pytest.fixture(scope="module")
-def hsr_demo() -> ModuleType:
+def load_hsr_demo_module(*, file_name: str, module_name: str) -> ModuleType:
     """
-    The HSR demo's ``demo`` module, its folder put on the path for the modules it imports.
+    :param file_name: The name of a demo's file in the folder of the HSR MuJoCo demos.
+    :param module_name: The name the demo's module is registered under.
+    :return: The demo's module, its folder put on the path for the modules it imports.
     """
     folder = (
         Path(__file__).parents[2] / "coraplex" / "demos" / "coraplex_hsr_mujoco_demo"
@@ -41,12 +45,30 @@ def hsr_demo() -> ModuleType:
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(folder))
         specification = importlib.util.spec_from_file_location(
-            "hsr_mujoco_demo", folder / "demo.py"
+            module_name, folder / file_name
         )
         module = importlib.util.module_from_spec(specification)
         patch.setitem(sys.modules, specification.name, module)
         specification.loader.exec_module(module)
     return module
+
+
+@pytest.fixture(scope="module")
+def hsr_demo() -> ModuleType:
+    """
+    The HSR demo's ``demo`` module, carrying the milk.
+    """
+    return load_hsr_demo_module(file_name="demo.py", module_name="hsr_mujoco_demo")
+
+
+@pytest.fixture(scope="module")
+def hsr_dishwasher_tab_demo() -> ModuleType:
+    """
+    The HSR demo's ``demo_dishwasher_tab`` module, carrying the dishwasher tab.
+    """
+    return load_hsr_demo_module(
+        file_name="demo_dishwasher_tab.py", module_name="hsr_mujoco_dishwasher_tab_demo"
+    )
 
 
 # %% carrying the milk
@@ -58,10 +80,33 @@ def test_the_milk_ends_where_it_is_set_down_on_the_table(hsr_demo):
     world = demonstration.run()
 
     [milk] = world.get_semantic_annotations_by_type(Milk)
-    set_down_at = demonstration._milk_pose_on(
-        world.get_body_by_name(hsr_demo.SceneBody.TABLE), milk
+    set_down_at = demonstration.compute_resting_pose(
+        surface=world.get_body_by_name(hsr_demo.SceneBody.TABLE), graspable=milk
     )
     position = world.compute_forward_kinematics_np(world.root, milk.root)[:3, 3]
+    assert list(position) == pytest.approx(
+        [float(set_down_at.x), float(set_down_at.y), float(set_down_at.z)], abs=0.02
+    )
+
+
+# %% carrying the dishwasher tab
+
+
+def test_the_dishwasher_tab_ends_where_it_is_set_down_on_the_table(
+    hsr_dishwasher_tab_demo,
+):
+    demonstration = hsr_dishwasher_tab_demo.DishwasherTabTransportDemonstration(
+        headless=True
+    )
+
+    world = demonstration.run()
+
+    [tab] = world.get_semantic_annotations_by_type(DishwasherTab)
+    set_down_at = demonstration.compute_resting_pose(
+        surface=world.get_body_by_name(hsr_dishwasher_tab_demo.SceneBody.TABLE),
+        graspable=tab,
+    )
+    position = world.compute_forward_kinematics_np(world.root, tab.root)[:3, 3]
     assert list(position) == pytest.approx(
         [float(set_down_at.x), float(set_down_at.y), float(set_down_at.z)], abs=0.02
     )

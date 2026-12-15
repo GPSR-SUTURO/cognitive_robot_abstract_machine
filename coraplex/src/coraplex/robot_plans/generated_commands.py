@@ -20,37 +20,31 @@ from coraplex.robot_plans.exceptions import (
     NoFreeStandingPose,
     NoFreeSurface,
     NoFreeTopInRoom,
-    NoGraspFitsGripper,
     NoPersonFound,
-    NoStandingPoseOnFloor,
     NothingToFind,
     ObjectNotGraspable,
     ObjectNotInRoom,
     UnmappedActionType,
 )
-from semantic_digital_twin.robots.robot_parts import AbstractRobot, Arm
+from semantic_digital_twin.robots.robot_parts import AbstractRobot
 from semantic_digital_twin.semantic_annotations.class_finder import (
     SemanticAnnotationClassFinder,
 )
 
 
-from coraplex.locations.locations import ReachabilityLocation
 from coraplex.perception import RoboKudoQuery
 from coraplex.plans.context_extensions import RobotAccess
-from coraplex.querying.grasp_closeness import GraspsByCloseness
 from coraplex.robot_plans.actions.base import Action
 from coraplex.robot_plans.actions.composite.searching import FindPersonAction
 from coraplex.robot_plans.actions.composite.transporting import (
     ManipulationAtStandingPoseAction,
-    MoveAndPickUpAction,
-    MoveAndPlaceAction,
 )
 from coraplex.robot_plans.actions.core.navigation import (
     NavigateAction,
     PathPlanningNavigateAction,
 )
-from coraplex.robot_plans.actions.core.placing import YawKeepingPlaceAction
 from coraplex.robot_plans.actions.core.talking import TalkingAction
+from coraplex.robot_plans.pick_and_place import LayerFront, ManipulationPlanner
 from coraplex.robot_plans.task_definitions import Command, Step
 from cramph.context import ContextExtension, StatechartContext
 from krrood.entity_query_language.factories import a
@@ -60,7 +54,7 @@ from krrood_spatial_math.spatial_types import (
     Pose,
     Pose2D,
 )
-from semantic_digital_twin.reasoning.predicates import OverFloorPlan, SupportedBy
+from semantic_digital_twin.reasoning.predicates import SupportedBy
 from semantic_digital_twin.reasoning.queries import (
     closest_object_in_a_room,
     find_free_space_in_room,
@@ -78,9 +72,9 @@ from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     CounterTop,
     KitchenIsland,
     Room,
-    Floor,
     Human,
     Table,
+    TrashCan,
 )
 
 from semantic_digital_twin.world import World
@@ -457,12 +451,23 @@ class FreeSpaceFinder:
         :param edge_middle: The middle of the edge of ``placeable_area`` the robot
             reaches over, see :meth:`middle_of_edge_facing`.
         :return: For each other graspable object resting on ``surface``, where the
-            center of ``placed_object`` may not lie: closer than :attr:`object_margin`
-            to that object, or behind it as seen from the edge of ``edge_middle``, in
-            the frame of the supporting surface.
+            center of ``placed_object`` may not lie: so close to that object that
+            ``placed_object`` or the open gripper of :attr:`robot` around it keeps less
+            than :attr:`object_margin` from it, or behind it as seen from the edge of
+            ``edge_middle``, in the frame of the supporting surface.
         """
         object_extents = placed_object.root.combined_mesh.extents
-        clearance = object_extents[:2].max() / 2 + self.object_margin
+        half_gripper_openings = (
+            []
+            if self.robot is None
+            else [
+                arm.end_effector.separation_when_open / 2 for arm in self.robot.all_arms
+            ]
+        )
+        clearance = (
+            max([object_extents[:2].max() / 2, *half_gripper_openings])
+            + self.object_margin
+        )
         surface_P_center = self.world.transform(
             placeable_area.center, surface.supporting_surface
         )
@@ -534,141 +539,6 @@ class FreeSpaceFinder:
         return Point3(x=center.x, y=edge_y, z=center.z, reference_frame=area_frame)
 
 
-# %% Manipulating at a reachable standing pose
-
-
-@dataclass(kw_only=True)
-class ManipulationPlanner:
-    """
-    Plans picking objects up and putting them down from where the robot of a plan can
-    reach them, with the robot's first arm.
-    """
-
-    context: StatechartContext
-    """
-    The context of the plan, whose robot manipulates the objects.
-    """
-
-    obstacle_clearance: float
-    """
-    How much further than its radius the base keeps away from the furniture on the way
-    to an object, in meters.
-    """
-
-    @property
-    def arm(self) -> Arm:
-        """
-        :return: The arm the robot manipulates with: its first one.
-        """
-        return self.context.require_extension(
-            extension_type=RobotAccess
-        ).robot.all_arms[0]
-
-    def pick_up(self, graspable: IsGraspable) -> ManipulationAtStandingPoseAction:
-        """
-        :param graspable: The object to pick up.
-        :return: A pick-up that drives to the standing pose closest to the object the
-            reachability costmap offers, and takes the object by the grasp closest to the robot
-            standing there that the gripper opens wide enough for.
-        :raises NoGraspFitsGripper: If every grasp is wider than the gripper opens.
-        """
-        arm = self.arm
-        standing_pose = self.standing_pose_on_floor(
-            ReachabilityLocation(
-                target_pose=Pose(reference_frame=graspable.root),
-                arm=arm,
-                context=self.context,
-                obstacle_clearance=self.obstacle_clearance,
-            )
-        )
-        grasps_closest_first = GraspsByCloseness(
-            graspable=graspable, standing_position=standing_pose, number_of_grasps=None
-        )()
-        fitting_grasp = next(
-            (
-                grasp
-                for grasp in grasps_closest_first
-                if grasp.width_along_closing_axis
-                <= arm.end_effector.separation_when_open
-            ),
-            None,
-        )
-        if fitting_grasp is None:
-            raise NoGraspFitsGripper(graspable=graspable, gripper=arm.end_effector)
-        return ManipulationAtStandingPoseAction(
-            standing_pose=standing_pose,
-            manipulated_location=Pose(reference_frame=graspable.root),
-            manipulation=MoveAndPickUpAction.from_standing_position(
-                standing_position=standing_pose, grasp=fitting_grasp, arm=arm
-            ),
-            arm=arm,
-            manipulated_object=graspable,
-            obstacle_clearance=self.obstacle_clearance,
-        )
-
-    def place(
-        self, held_object: IsGraspable, target_location: Pose
-    ) -> ManipulationAtStandingPoseAction:
-        """
-        :param held_object: The object to put down, held by :attr:`arm`.
-        :param target_location: Where to put the object down.
-        :return: A placing that carries the object to the standing pose closest to
-            ``target_location`` the reachability costmap offers and puts it down there,
-            turned as it is held.
-        """
-        arm = self.arm
-        standing_pose = self.standing_pose_on_floor(
-            ReachabilityLocation(
-                target_pose=target_location,
-                arm=arm,
-                context=self.context,
-                obstacle_clearance=self.obstacle_clearance,
-            )
-        )
-        return ManipulationAtStandingPoseAction(
-            standing_pose=standing_pose,
-            manipulated_location=target_location,
-            manipulation=MoveAndPlaceAction.from_standing_position(
-                standing_position=standing_pose,
-                graspable=held_object,
-                goal_pose=target_location,
-                arm=arm,
-                place_type=YawKeepingPlaceAction,
-            ),
-            arm=arm,
-            manipulated_object=held_object,
-            obstacle_clearance=self.obstacle_clearance,
-        )
-
-    def standing_pose_on_floor(self, location: ReachabilityLocation) -> Pose2D:
-        """
-        :param location: Where the robot can stand to reach its target.
-        :return: Of the candidates of ``location`` that lie over a floor, the one closest
-            to the target, so the arm reaches straight for it.
-        :raises NoStandingPoseOnFloor: If no candidate lies over a floor.
-        """
-        world = self.context.world
-        floors = world.get_semantic_annotations_by_type(Floor)
-        candidates_over_floor = [
-            candidate
-            for candidate in location
-            if any(
-                OverFloorPlan(pose=candidate.pose, floor=floor.root)()
-                for floor in floors
-            )
-        ]
-        if not candidates_over_floor:
-            raise NoStandingPoseOnFloor(target_pose=location.target_pose)
-        world_P_target = world.transform(location.target_pose, world.root).position
-        return min(
-            candidates_over_floor,
-            key=lambda candidate: numpy.linalg.norm(
-                world.transform(candidate.pose, world.root).position.to_np()[:2]
-                - world_P_target.to_np()[:2]
-            ),
-        )
-
-
 # %% Mapping each kind of step to an action
 
 
@@ -734,6 +604,7 @@ class ActionMapper:
 
     def create_placing(
         self,
+        *,
         named_object: HasRootBody | None,
         location_type: type[SemanticAnnotation] | None,
         location: SemanticAnnotation | None,
@@ -742,13 +613,30 @@ class ActionMapper:
         :param named_object: The object the step puts down.
         :param location_type: The kind of place the step names.
         :param location: The place the step puts the object down at.
-        :return: Putting ``named_object`` down at a free spot at ``location``.
+        :return: Dropping ``named_object`` into ``location`` if it is a trash can, else
+            setting it down on the shelf layers of the first cabinet of the named kind
+            holding any, or on the named shelf layers a cabinet holds, else putting it
+            down at a free spot at ``location``.
         :raises MissingActionArgument: If the step names no place.
         """
         held_object = self.carried_object(ActionType.PLACE, named_object)
         if location is None:
             raise MissingActionArgument(
                 action=ActionType.PLACE, argument=PayloadKey.LOCATION
+            )
+        planner = ManipulationPlanner(
+            context=self.context, obstacle_clearance=self.obstacle_clearance
+        )
+        if isinstance(location, TrashCan):
+            return planner.drop_into_trash_can(held_object, location)
+        fronts = LayerFront.find_in_cabinets(
+            world=self.context.world, location_type=location_type
+        )
+        if fronts:
+            first_cabinet = fronts[0].cabinet
+            return planner.place_on_shelf_layers(
+                held_object,
+                [front for front in fronts if front.cabinet is first_cabinet],
             )
         robot = self.context.require_extension(extension_type=RobotAccess).robot
         target_location = FreeSpaceFinder(
@@ -759,9 +647,7 @@ class ActionMapper:
             placed_object=held_object,
             robot_root=robot.root,
         )
-        return ManipulationPlanner(
-            context=self.context, obstacle_clearance=self.obstacle_clearance
-        ).place(held_object, target_location)
+        return planner.place(held_object, target_location)
 
     def create_finding(
         self, named_object: HasRootBody | None, person: Human | None
@@ -914,7 +800,11 @@ class PlannedAction:
             case ActionType.PICK_UP:
                 action = mapper.create_pick_up(named_object)
             case ActionType.PLACE:
-                action = mapper.create_placing(named_object, location_type, location)
+                action = mapper.create_placing(
+                    named_object=named_object,
+                    location_type=location_type,
+                    location=location,
+                )
             case ActionType.FIND:
                 action = mapper.create_finding(named_object, person)
             case _:

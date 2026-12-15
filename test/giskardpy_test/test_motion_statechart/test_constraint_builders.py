@@ -133,11 +133,10 @@ def rotation_goal_bounds(
 
 
 def test_rotation_goal_caps_the_angle_it_demands():
-    """The bounds are in units of the half angle, so the cap is applied to the
-    angle:
+    """
+    The bounds are in units of the half angle, so the cap is applied to the angle:
 
-    a far away goal demands a rotation of exactly twice the reachable
-    change.
+    a far away goal demands a rotation of exactly twice the reachable change.
     """
     uncapped, capped, reachable_change = rotation_goal_bounds(
         GeometricConstraintBuilder.add_rotation_goal_constraints, np.pi / 2

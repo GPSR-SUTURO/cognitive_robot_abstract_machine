@@ -40,12 +40,12 @@ from coraplex.robot_plans.generated_commands import (
     GeneratedCommand,
     GeneratedPlan,
     FreeSpaceFinder,
-    ManipulationPlanner,
     PayloadKey,
     PlannedAction,
     WorldReferenceResolver,
 )
 from coraplex.perception import RoboKudoQuery, RoboKudoQueryTask
+from coraplex.robot_plans.pick_and_place import ManipulationPlanner
 from coraplex.robot_plans.actions.base import Action
 from coraplex.robot_plans.actions.composite.transporting import (
     MoveAndPickUpAction,
@@ -1345,6 +1345,77 @@ def test_free_pose_keeps_clear_of_an_object_standing_on_the_surface(
             reference_frame=world.root,
         )
     )
+
+
+def test_free_pose_keeps_room_for_the_open_gripper_beside_an_object(
+    kitchen_environment_with_an_apple: World, hsr_world_copy: World
+) -> None:
+    """
+    Beside an object already standing on the surface, the center of an object put down
+    keeps the half opening of the robot's open gripper plus the object margin from it,
+    so the fingers do not hit it when they let go.
+    """
+    world = kitchen_environment_with_an_apple
+    world.merge_world_at_pose(
+        hsr_world_copy, HomogeneousTransformationMatrix.from_xyz_rpy(x=-10.0, y=-10.0)
+    )
+    [robot] = world.get_semantic_annotations_by_type(HSRB)
+    [kitchen_island] = world.get_semantic_annotations_by_type(KitchenIsland)
+    [counter_top] = [
+        counter_top
+        for counter_top in world.get_semantic_annotations_by_type(CounterTop)
+        if counter_top is not kitchen_island.counter_top
+    ]
+    apple = world.get_semantic_annotation_by_name("apple")
+    finder = FreeSpaceFinder(world=world, robot=robot)
+    finder.pose_on_first_free_surface(
+        surfaces=[counter_top],
+        placed_object=apple,
+        robot_position=Point3(reference_frame=world.root),
+    )
+    placeable_area = finder.placeable_area(surface=counter_top, placed_object=apple)
+    surface_frame = counter_top.supporting_surface
+    surface_top = counter_top.root.collision.as_bounding_box_collection_in_frame(
+        world.root
+    ).bounding_box()
+    world_P_center = world.transform(placeable_area.center, world.root)
+    with world.modify_world():
+        milk = Milk.create_with_new_body_in_world(
+            world=world,
+            name="milk_in_the_middle",
+            world_root_T_self=HomogeneousTransformationMatrix.from_xyz_rpy(
+                x=float(world_P_center.x),
+                y=float(world_P_center.y),
+                z=surface_top.max_z + 0.1,
+            ),
+            scale=Scale(0.06, 0.06, 0.2),
+        )
+    edge_middle = finder.middle_of_edge_facing(
+        area=placeable_area, position=Point3(reference_frame=world.root)
+    )
+
+    [blocked_area] = finder.blocked_areas(
+        surface=counter_top,
+        placed_object=apple,
+        placeable_area=placeable_area,
+        edge_middle=edge_middle,
+    )
+
+    milk_box = milk.root.collision.as_bounding_box_collection_in_frame(
+        surface_frame
+    ).bounding_box()
+    faces_along_x = not numpy.isclose(
+        float(edge_middle.x), float(placeable_area.center.x)
+    )
+    room_beside = (
+        (milk_box.min_y - blocked_area.min_y, blocked_area.max_y - milk_box.max_y)
+        if faces_along_x
+        else (milk_box.min_x - blocked_area.min_x, blocked_area.max_x - milk_box.max_x)
+    )
+    expected_room = (
+        robot.all_arms[0].end_effector.separation_when_open / 2 + finder.object_margin
+    )
+    assert room_beside == pytest.approx((expected_room, expected_room))
 
 
 def test_free_pose_is_not_behind_an_object_seen_from_the_robot(

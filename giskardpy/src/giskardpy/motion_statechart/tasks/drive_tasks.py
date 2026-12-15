@@ -153,8 +153,10 @@ class DrivenBaseTaskFromStart(DrivenBaseTask, ABC):
 
 @dataclass(eq=False, repr=False, kw_only=True)
 class BasePosition(DrivenBaseTask, HasCruiseVelocityParameter):
-    """Drives the base along the floor to below the position of
-    :attr:`goal_pose`, with an error in meters."""
+    """
+    Drives the base along the floor to below the position of :attr:`goal_pose`, with an
+    error in meters.
+    """
 
     def build_artifacts(self) -> MotionNodeArtifacts:
         """
