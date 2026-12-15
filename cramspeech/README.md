@@ -55,15 +55,18 @@ looks it up with the world query tool, which takes one EQL query such as
 from pathlib import Path
 
 from cramspeech.inference.plan_model import PlanModel
+from cramspeech.inference.world_reader import WorldGraphReader
 from cramspeech.planning_core.exceptions import PlanLanguageError
 
 plan_model = PlanModel(model_path=Path("plan-q4.gguf"))
+world_graph = WorldGraphReader(world=world).read_world_graph(world_identifier="arena")
 
 transcript = recognizer.hear_next_utterance(timeout=10.0)
 conversation = plan_model.plan_instruction(
     instruction=transcript.text,
-    world_graph=world_graph,          # the map, for example from WorldGraphReader
-    robot_location="kitchen_1",
+    world_graph=world_graph,          # the rooms, furniture and objects of the world
+    robot_location="kitchen_1",       # the room or place the robot stands at
+    open_containers=frozenset({"fridge_1"}),  # none by default
 )
 if isinstance(conversation, PlanLanguageError):  # a turn was cut off
     raise conversation
@@ -72,6 +75,8 @@ for exchange in conversation.exchanges:          # what the model looked up
 print(conversation.plan_turn.plan.to_python_text())
 ```
 
+- `WorldGraphReader` needs the extra `world`. It reads no door or drawer positions and not where
+  the robot stands, so the caller passes both.
 - Each turn is held by a grammar to calls of the world query tool or a plan in the plan
   language. A plan names only the robot location and the rooms, places and objects an answer
   showed, and may name any object by its word.
@@ -96,7 +101,7 @@ gpsr-export-dataset --archive-directory data/procthor_houses/_archives \
   `<split>.jsonl`, and the frozen `benchmark.jsonl`: 170 episodes in validation houses of its own
   and 30 on the CRAM maps. `manifest.json` holds the SHA-256 digest of every file.
 - No house and no instruction is in two splits. The same seed writes the same bytes.
-- It needs the extra `dataset`. Reading the files back with `TaskBundle.read_json_lines` does not.
+- It needs the extra `world`. Reading the files back with `TaskBundle.read_json_lines` does not.
 
 ## Evaluation
 

@@ -28,7 +28,7 @@ from cramspeech.planning_core.exceptions import (
 )
 from cramspeech.planning_core.world import WorldGraph
 
-from ..dataset.language_model_stand_ins import CharacterTokenizer, GeneratorWritingTurns
+from ..dataset.rollout_stand_ins import CharacterTokenizer, GeneratorWritingTurns
 
 
 # %% fixtures

@@ -27,7 +27,8 @@ keywords = ["robotics", "speech recognition", "whisper", "pycram"]
 requires-python = ">=3.11"
 
 [project.optional-dependencies]
-dataset = [
+# Reading a CRAM world into the world graph a plan is made on.
+world = [
     "semantic_digital_twin>=26.10.0",
 ]
 
