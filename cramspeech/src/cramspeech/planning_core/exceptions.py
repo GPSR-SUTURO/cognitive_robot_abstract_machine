@@ -76,4 +76,8 @@ class MalformedToolCall(PlanLanguageError):
         return f"The tool calls {self.tool_call_text!r} are no calls of the world query tool."
 
     def suggest_correction(self) -> str:
-        return 'Write each call as <tool_call>, a line {"name": "query_world", "arguments": {...}} with string arguments of WorldQuery, and </tool_call>.'
+        return (
+            'Write each call as <tool_call>, a line {"name": "query_world", '
+            '"arguments": {"eql": "..."}} with the one argument eql, a string, '
+            "and </tool_call>."
+        )

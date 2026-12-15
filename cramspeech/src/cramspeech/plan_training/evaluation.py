@@ -37,10 +37,6 @@ from cramspeech.planning_core.conversation import (
     PlanningConversation,
     QuestionAnswerer,
 )
-from cramspeech.planning_core.world import (
-    QuerySignature,
-    WorldResponseFormat,
-)
 
 
 # %% episodes
@@ -300,16 +296,6 @@ class EvaluationCommandLine(CommandLineSettings):
     The split whose episodes the model plans.
     """
 
-    query_signature: QuerySignature = QuerySignature.FILTERS
-    """
-    The arguments the world query tool takes, as the model was trained on them.
-    """
-
-    response_format: WorldResponseFormat = WorldResponseFormat.COMPACT_ROOM_LINES
-    """
-    How the answers of the world query tool look, as the model was trained on them.
-    """
-
     @classmethod
     def run(cls) -> None:
         """
@@ -334,11 +320,7 @@ class EvaluationCommandLine(CommandLineSettings):
         """
         :return: How the model did on the split and on :class:`GeneralQuestionSuite`.
         """
-        plan_model = PlanModel(
-            model_path=self.model_path,
-            query_signature=self.query_signature,
-            response_format=self.response_format,
-        )
+        plan_model = PlanModel(model_path=self.model_path)
         episodes = TaskBundle.read_json_lines(
             path=self.dataset_directory
             / f"{self.split}{DatasetFileName.EPISODE_SUFFIX}"

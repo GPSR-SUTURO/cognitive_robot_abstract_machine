@@ -1,185 +1,160 @@
 """
-Asking a world graph what is where.
+Asking a world graph what is where with queries of the entity query language.
 """
 
 from __future__ import annotations
 
 import pytest
-from cramspeech.planning_core.world import (
-    BulletListFormatter,
-    JsonFormatter,
-    LocatedSearch,
-    PlaceCapability,
-    QuerySignature,
-    WorldGraph,
-    WorldQuery,
-    WorldQueryEngine,
-)
-
-
-# %% filters
-@pytest.mark.parametrize(
-    ("query", "expected_places"),
-    [
-        (WorldQuery(), ["side_table_1", "desk_1", "fridge_1"]),
-        (WorldQuery(room="kitchen"), ["side_table_1", "fridge_1"]),
-        (WorldQuery(room="bedroom_1"), ["desk_1"]),
-        (WorldQuery(place="fridge_1"), ["fridge_1"]),
-        (WorldQuery(place="side table"), ["side_table_1"]),
-        (WorldQuery(place="table"), ["side_table_1", "desk_1"]),
-        (WorldQuery(object_name="knife_1"), ["side_table_1"]),
-        (WorldQuery(object_name="bowl"), ["fridge_1"]),
-        (WorldQuery(object_name="fruit"), ["side_table_1", "desk_1"]),
-        (WorldQuery(object_name="object"), ["side_table_1", "desk_1", "fridge_1"]),
-        (WorldQuery(capability=PlaceCapability.OPENABLE), ["fridge_1"]),
-        (WorldQuery(room="kitchen", object_name="fruit"), ["side_table_1"]),
-    ],
-)
-def test_query_returns_the_places_that_pass_every_filter(
-    world_graph: WorldGraph, query: WorldQuery, expected_places: list[str]
-) -> None:
-    """
-    Rooms, places and objects are found by their identifier, their type and their more
-    general types.
-
-    An object inside the closed fridge does not count.
-    """
-    result = WorldQueryEngine(world_graph=world_graph).execute_query(query=query)
-
-    assert [match.place.identifier for match in result.matches] == expected_places
-
-
-# %% search with a location
-@pytest.mark.parametrize(
-    ("query", "expected_places"),
-    [
-        (LocatedSearch(query="kitchen"), ["side_table_1", "fridge_1"]),
-        (LocatedSearch(query="table"), ["side_table_1", "desk_1"]),
-        (LocatedSearch(query="fruit"), ["side_table_1", "desk_1"]),
-        (LocatedSearch(query="openable"), ["fridge_1"]),
-        (LocatedSearch(query="fruit", location="bedroom"), ["desk_1"]),
-        (LocatedSearch(query="apple", location="side table"), ["side_table_1"]),
-        (LocatedSearch(query="apple", location="desk"), []),
-    ],
-)
-def test_search_matches_any_name_within_its_location(
-    world_graph: WorldGraph, query: LocatedSearch, expected_places: list[str]
-) -> None:
-    """
-    The word may name the room, the place, a visible object or a capability, and the
-    location limits the places to a room or place it names.
-    """
-    result = WorldQueryEngine(world_graph=world_graph).execute_query(query=query)
-
-    assert [match.place.identifier for match in result.matches] == expected_places
-
-
-@pytest.mark.parametrize(
-    ("signature", "arguments"),
-    [
-        (QuerySignature.QUERY_AND_LOCATION, {"location": "kitchen"}),
-        (QuerySignature.QUERY_AND_LOCATION, {"query": "cup", "room": "kitchen"}),
-        (QuerySignature.FILTERS, {"query": "cup"}),
-        (QuerySignature.FILTERS, {"capability": "flying"}),
-    ],
-)
-def test_arguments_that_make_no_lookup_are_refused(
-    signature: QuerySignature, arguments: dict[str, str]
-) -> None:
-    """
-    A required argument may not be missing, and no argument may be unknown or have a
-    value outside its enumeration.
-    """
-    assert signature.lookup_type.from_arguments(arguments=arguments) is None
-
-
-# %% answer formats
-def test_bullet_list_names_one_place_per_line(world_graph: WorldGraph) -> None:
-    """
-    Each bullet names the room, the place, whether it is open and what is visible.
-    """
-    engine = WorldQueryEngine(
-        world_graph=world_graph,
-        response_formatter=BulletListFormatter(),
-        maximum_returned_places=2,
-    )
-
-    result = engine.execute_query(query=WorldQuery(object_name="object"))
-
-    assert result.text == (
-        "- kitchen_1: side_table_1 (apple_1, knife_1)\n"
-        "- bedroom_1: desk_1 (orange_1)\n"
-        "- 1 more matching places"
-    )
-
-
-def test_json_answer_names_each_place_with_its_room(world_graph: WorldGraph) -> None:
-    """
-    Each place carries its room, whether it is open if it opens, and its visible
-    objects.
-    """
-    engine = WorldQueryEngine(
-        world_graph=world_graph, response_formatter=JsonFormatter()
-    )
-
-    result = engine.execute_query(query=WorldQuery(room="kitchen"))
-
-    assert result.text == (
-        '{"places": [{"room": "kitchen_1", "place": "side_table_1", '
-        '"objects": ["apple_1", "knife_1"]}, {"room": "kitchen_1", "place": '
-        '"fridge_1", "open": false, "objects": ["bowl_1"]}]}'
-    )
+from cramspeech.planning_core.eql import EqlQuery, WorldQueryEngine
+from cramspeech.planning_core.world import WorldGraph
 
 
 # %% answers
-def test_closed_container_hides_only_what_is_inside(world_graph: WorldGraph) -> None:
+@pytest.mark.parametrize(
+    ("eql", "expected_text"),
+    [
+        (
+            "an(entity(room))",
+            "kitchen_1: side_table_1, fridge_1 [closed]\nbedroom_1: desk_1",
+        ),
+        (
+            "an(entity(room).where(contains(room.names, 'Kitchen')))",
+            "kitchen_1: side_table_1, fridge_1 [closed]",
+        ),
+        (
+            "an(entity(place).where(contains(place.names, 'fridge_1')))",
+            "kitchen_1: fridge_1 [closed] (bowl_1)",
+        ),
+        (
+            "an(entity(place).where(contains(place.names, 'side table')))",
+            "kitchen_1: side_table_1 (apple_1, knife_1)",
+        ),
+        (
+            "an(entity(place).where(contains(place.names, 'table')))",
+            "kitchen_1: side_table_1 (apple_1, knife_1)\nbedroom_1: desk_1 (orange_1)",
+        ),
+        (
+            "an(entity(place).where(contains(place.names, 'table'), "
+            "contains(place.room.names, 'bedroom')))",
+            "bedroom_1: desk_1 (orange_1)",
+        ),
+        (
+            "an(entity(place).where(contains(place.capabilities, 'openable')))",
+            "kitchen_1: fridge_1 [closed] (bowl_1)",
+        ),
+        (
+            "an(entity(place).where(contains(place.names, 'fridge'), "
+            "place.is_open == False))",
+            "kitchen_1: fridge_1 [closed] (bowl_1)",
+        ),
+        (
+            "an(entity(place).where(contains(place.names, 'fridge'), "
+            "place.is_open != False))",
+            "No matches.",
+        ),
+        (
+            "an(entity(place).where(or_(contains(place.names, 'desk'), "
+            "contains(place.names, 'fridge'))))",
+            "bedroom_1: desk_1 (orange_1)\nkitchen_1: fridge_1 [closed] (bowl_1)",
+        ),
+        (
+            "an(entity(place).where(contains(place.room.names, 'kitchen'), "
+            "not_(contains(place.names, 'table'))))",
+            "kitchen_1: fridge_1 [closed] (bowl_1)",
+        ),
+        (
+            "an(entity(place).where(and_(contains(place.names, 'table'), "
+            "contains(place.room.names, 'kitchen'))))",
+            "kitchen_1: side_table_1 (apple_1, knife_1)",
+        ),
+        (
+            "an(entity(item).where(contains(item.names, 'apple')))",
+            "kitchen_1: side_table_1 (apple_1)",
+        ),
+        (
+            "an(entity(item).where(contains(item.names, 'fruit')))",
+            "kitchen_1: side_table_1 (apple_1)\nbedroom_1: desk_1 (orange_1)",
+        ),
+        (
+            "an(entity(item).where(contains(item.names, 'fruit'), "
+            "contains(item.room.names, 'kitchen')))",
+            "kitchen_1: side_table_1 (apple_1)",
+        ),
+        (
+            "an(entity(item).where(contains(item.place.capabilities, 'openable')))",
+            "kitchen_1: fridge_1 [closed] (bowl_1)",
+        ),
+        ("an(entity(item).where(contains(item.names, 'tomato')))", "No matches."),
+    ],
+)
+def test_query_answers_with_the_matching_rooms_places_and_items(
+    world_graph: WorldGraph, eql: str, expected_text: str
+) -> None:
     """
-    The bowl on top of the fridge is visible either way.
+    Rooms, places and items are found by their identifier, their type and their more
+    general types, whatever the case of the word.
+
+    An item inside the closed fridge is in no answer.
     """
-    query = WorldQuery(room="kitchen")
-    closed = WorldQueryEngine(world_graph=world_graph)
+    result = WorldQueryEngine(world_graph=world_graph).answer_query(
+        query=EqlQuery(eql=eql)
+    )
+
+    assert result.text == expected_text
+
+
+def test_open_container_shows_what_is_inside(world_graph: WorldGraph) -> None:
+    """
+    The tomato inside the fridge is visible once the fridge is open.
+    """
+    query = EqlQuery.from_place_words(place_word="fridge")
+
+    closed = WorldQueryEngine(world_graph=world_graph).answer_query(query=query)
     opened = WorldQueryEngine(
         world_graph=world_graph, open_containers=frozenset({"fridge_1"})
-    )
+    ).answer_query(query=query)
 
-    assert closed.execute_query(query=query).text == (
-        "kitchen_1: side_table_1 (apple_1, knife_1), fridge_1 [closed] (bowl_1)"
-    )
-    assert opened.execute_query(query=query).text == (
-        "kitchen_1: side_table_1 (apple_1, knife_1), fridge_1 [open] (bowl_1, tomato_1)"
-    )
+    assert closed.text == "kitchen_1: fridge_1 [closed] (bowl_1)"
+    assert opened.text == "kitchen_1: fridge_1 [open] (bowl_1, tomato_1)"
 
 
-def test_answer_stops_at_the_maximum_number_of_places(world_graph: WorldGraph) -> None:
+# %% what an answer reveals
+def test_answer_stops_at_the_maximum_and_reveals_only_what_it_names(
+    world_graph: WorldGraph,
+) -> None:
     """
-    The answer says how many places are missing, and only what it names is revealed.
+    The answer says how many matches are missing, and only the shown ones are revealed.
     """
-    engine = WorldQueryEngine(world_graph=world_graph, maximum_returned_places=2)
+    engine = WorldQueryEngine(world_graph=world_graph, maximum_returned_matches=1)
 
-    result = engine.execute_query(query=WorldQuery())
+    result = engine.execute_query(query=EqlQuery.from_place_words(place_word="table"))
 
-    assert result.text == (
-        "kitchen_1: side_table_1 (apple_1, knife_1)\n"
-        "bedroom_1: desk_1 (orange_1)\n"
-        "More matching places: 1"
-    )
-    assert engine.revealed_location_identifiers == {
-        "kitchen_1",
-        "side_table_1",
-        "bedroom_1",
-        "desk_1",
-    }
-    assert engine.revealed_object_identifiers == {"apple_1", "knife_1", "orange_1"}
+    assert result.text == "kitchen_1: side_table_1 (apple_1, knife_1)\nMore matches: 1"
+    assert engine.revealed_location_identifiers == {"kitchen_1", "side_table_1"}
+    assert engine.revealed_object_identifiers == {"apple_1", "knife_1"}
 
 
-def test_query_without_a_match_reveals_nothing(world_graph: WorldGraph) -> None:
+@pytest.mark.parametrize(
+    "eql",
+    [
+        "__import__('os')",
+        "an(entity(room)",
+        "an(entity(place).where(contains(item.names, 'apple')))",
+        "an(entity(item).where(contains(item.label, 'apple')))",
+        "an(entity(place).where(contains(place.capabilities, 'edible')))",
+    ],
+)
+def test_bad_query_gets_the_error_text_and_reveals_nothing(
+    world_graph: WorldGraph, eql: str
+) -> None:
     """
-    The answer is a sentence, so that the model does not read an empty turn.
+    A query that is no query of the tool, such as one that asks a place for an item
+    condition, an unknown attribute or an unknown capability, gets the error text.
     """
     engine = WorldQueryEngine(world_graph=world_graph)
 
-    result = engine.execute_query(query=WorldQuery(object_name="tomato"))
+    result = engine.execute_query(query=EqlQuery(eql=eql))
 
-    assert result.text == "No place matches."
+    assert result.text == WorldQueryEngine.error_text
     assert not engine.revealed_location_identifiers
     assert not engine.revealed_object_identifiers

@@ -42,6 +42,8 @@ from cramspeech.plan_dataset.simulation import (
 from cramspeech.planning_core.conversation import (
     AssistantTurn,
     ChatMarkup,
+    ChatMessage,
+    ChatRole,
     MultiTurnChatFormatter,
     PlanningConversation,
     PlanTurn,
@@ -55,16 +57,10 @@ from cramspeech.planning_core.exceptions import (
 )
 from cramspeech.planning_core.plan_language import (
     InstructionPlan,
+    PersonName,
 )
-from cramspeech.planning_core.world import (
-    LocatedSearch,
-    PlaceCapability,
-    QuerySignature,
-    WorldGraph,
-    WorldQuery,
-    WorldQueryEngine,
-    WorldResponseFormat,
-)
+from cramspeech.planning_core.eql import EqlQuery, WorldQueryEngine
+from cramspeech.planning_core.world import WorldGraph
 
 from .conftest import reveal_everything
 
@@ -73,13 +69,12 @@ from .conftest import reveal_everything
 @pytest.fixture
 def query_turn() -> QueryTurn:
     """
-    :return: A turn that asks for the open containers of the kitchen and for a crème
-        brûlée anywhere.
+    :return: A turn that asks for the kitchen and for a crème brûlée anywhere.
     """
     return QueryTurn(
         queries=(
-            WorldQuery(room="kitchen", capability=PlaceCapability.OPENABLE),
-            WorldQuery(object_name="crème brûlée"),
+            EqlQuery.from_room_word(word="kitchen"),
+            EqlQuery.from_object_word(word="crème brûlée"),
         )
     )
 
@@ -102,18 +97,15 @@ def test_turns_are_written_as_the_chat_template_of_qwen_writes_them(
     query_turn: QueryTurn, plan_turn: PlanTurn
 ) -> None:
     """
-    Each query is one call of the world query tool with only the filters it sets, and a
-    turn without think tags holds only its plan, even if the model reasoned.
+    Each query is one call of the world query tool with its EQL string, and a turn
+    without think tags holds only its plan, even if the model reasoned.
     """
     thought = PlanTurn(reasoning="The fridge is closed.", plan=plan_turn.plan)
 
-    assert query_turn.render_text() == (
-        "<tool_call>\n"
-        '{"name": "query_world", "arguments": {"room": "kitchen", "capability": "openable"}}\n'
-        "</tool_call>\n"
-        "<tool_call>\n"
-        '{"name": "query_world", "arguments": {"object_name": "crème brûlée"}}\n'
+    assert query_turn.render_text() == "\n".join(
+        f'<tool_call>\n{{"name": "query_world", "arguments": {{"eql": "{query.eql}"}}}}\n'
         "</tool_call>"
+        for query in query_turn.queries
     )
     assert thought.render_text() == plan_turn.plan.to_python_text()
 
@@ -146,34 +138,32 @@ def test_turn_reads_back_to_itself(
     )
 
 
-def test_search_call_reads_back_to_itself() -> None:
+def test_tool_call_with_other_whitespace_between_its_tokens_is_read() -> None:
     """
-    A call with a word and a location reads back as the search it writes.
+    A call written without the spaces of the chat template, or with more of them, reads
+    as the query it holds.
     """
-    turn = QueryTurn(queries=(LocatedSearch(query="cup", location="kitchen"),))
+    query = EqlQuery.from_object_word(word="cup")
 
-    assert (
-        AssistantTurn.read_text(text=turn.render_text(), lookup_type=LocatedSearch)
-        == turn
-    )
+    for text in (
+        f'<tool_call>\n{{"name":"query_world","arguments":{{"eql":"{query.eql}"}}}}\n</tool_call>',
+        f'<tool_call>\n{{ "name" :  "query_world",  "arguments" : {{ "eql" : "{query.eql}" }} }}\n</tool_call>',
+    ):
+        assert AssistantTurn.read_text(text=text) == QueryTurn(queries=(query,))
 
 
 @pytest.mark.parametrize(
     ("text", "reasoning_format", "error_type"),
     [
-        pytest.param(text, ReasoningFormat.NONE, MalformedToolCall, id=f"call {index}")
-        for index, text in enumerate(
-            [
-                '<tool_call>\n{"name": "query_world", "arguments": {"room": "kitchen"}}',
-                '<tool_call>\n{"name": "query_world", "arguments": {"room": "kitchen"}}\n</tool>',
-                '<tool_call>\n{"name": "ask_world", "arguments": {"room": "kitchen"}}\n</tool_call>',
-                '<tool_call>\n{"name": "query_world", "arguments": {"color": "red"}}\n</tool_call>',
-                '<tool_call>\n{"name": "query_world", "arguments": {"room": "a", "room": "b"}}\n</tool_call>',
-                '<tool_call>\n{"name": "query_world", "arguments": {"capability": "edible"}}\n</tool_call>',
-                '<tool_call>\n{"name": "query_world", "arguments": {"room": 3}}\n</tool_call>',
-                '<tool_call>\n{"name": "query_world", "arguments": {"room": "kitchen}}\n</tool_call>',
-            ]
-        )
+        pytest.param(text, ReasoningFormat.NONE, MalformedToolCall, id=identifier)
+        for identifier, text in {
+            "end tag missing": '<tool_call>\n{"name": "query_world", "arguments": {"eql": "an(entity(item))"}}',
+            "wrong tool name": '<tool_call>\n{"name": "ask_world", "arguments": {"eql": "an(entity(item))"}}\n</tool_call>',
+            "eql missing": '<tool_call>\n{"name": "query_world", "arguments": {}}\n</tool_call>',
+            "extra argument": '<tool_call>\n{"name": "query_world", "arguments": {"eql": "an(entity(item))", "room": "kitchen"}}\n</tool_call>',
+            "value not a string": '<tool_call>\n{"name": "query_world", "arguments": {"eql": 3}}\n</tool_call>',
+            "string not closed": '<tool_call>\n{"name": "query_world", "arguments": {"eql": "an(entity(item))}}\n</tool_call>',
+        }.items()
     ]
     + [
         pytest.param("", ReasoningFormat.NONE, MalformedPlanStatement, id="empty"),
@@ -215,11 +205,10 @@ def test_conversation_is_written_in_the_chat_format_of_qwen_and_only_assistant_t
     query_turn: QueryTurn, plan_turn: PlanTurn
 ) -> None:
     """
-    The answers to the calls of one turn share one user message, and the reasoning
-    stands in front of the calls and the plan.
+    The planning prompt is the system message, which a general chat does not have.
 
     Training learns the text and the end tag of every assistant turn, and no token of
-    the instruction or of a tool answer.
+    the system message, the instruction or a tool answer.
     """
     responses = ("kitchen_1: fridge_1 [closed]", "No place matches.")
     conversation = PlanningConversation(
@@ -232,8 +221,11 @@ def test_conversation_is_written_in_the_chat_format_of_qwen_and_only_assistant_t
         ),
         plan_turn=plan_turn,
     )
-    formatter = MultiTurnChatFormatter(
-        system_prompt="Plan.", reasoning_format=ReasoningFormat.THINK_TAGS
+    formatter = MultiTurnChatFormatter(reasoning_format=ReasoningFormat.THINK_TAGS)
+    [system_message, *_] = formatter.prompt_messages(
+        instruction=conversation.instruction,
+        robot_location=conversation.robot_location,
+        exchanges=conversation.exchanges,
     )
     unreasoned = replace(
         conversation,
@@ -245,7 +237,7 @@ def test_conversation_is_written_in_the_chat_format_of_qwen_and_only_assistant_t
     )
 
     assert formatter.render_conversation(conversation=conversation) == (
-        "<|im_start|>system\nPlan.<|im_end|>\n"
+        f"<|im_start|>system\n{system_message.text}<|im_end|>\n"
         "<|im_start|>user\nRobot location: kitchen_1\nOpen the fridge.<|im_end|>\n"
         "<|im_start|>assistant\n<think>\nWhere is it?\n</think>\n"
         f"{query_turn.render_text()}<|im_end|>\n"
@@ -254,12 +246,19 @@ def test_conversation_is_written_in_the_chat_format_of_qwen_and_only_assistant_t
         "<tool_response>\nNo place matches.\n</tool_response><|im_end|>\n"
         f"<|im_start|>assistant\n{plan_turn.render_text()}<|im_end|>\n"
     )
+    assert system_message.role is ChatRole.SYSTEM
     assert [part.text for part in parts if part.is_learned] == [
         f"{query_turn.render_text()}{ChatMarkup.MESSAGE_END}",
         f"{plan_turn.render_text()}{ChatMarkup.MESSAGE_END}",
     ]
     assert "".join(part.text for part in parts) == plain_formatter.render_conversation(
         conversation=unreasoned
+    )
+    assert not any(
+        part.text.startswith(f"{ChatMarkup.MESSAGE_START}{ChatRole.SYSTEM}")
+        for part in plain_formatter.render_parts(
+            messages=[ChatMessage(role=ChatRole.USER, text="Hello.")]
+        )
     )
 
 
@@ -324,7 +323,10 @@ def test_oracle_asks_for_each_location_before_the_plan_names_it(
         target_identifier="kitchen_1",
         situation_kind=SituationKind.CLEAN_MAP,
     )
-    queries = (WorldQuery(object_name="apple"), WorldQuery(place="desk"))
+    queries = (
+        EqlQuery.from_object_word(word="apple"),
+        EqlQuery.from_place_words(place_word="desk"),
+    )
     engine = WorldQueryEngine(world_graph=world_graph)
 
     assert OracleTrajectoryBuilder(world_graph=world_graph).build_conversation(
@@ -382,42 +384,39 @@ def test_oracle_shows_the_map_as_the_robot_believes_it(
     assert "apple" not in answers and "knife" not in answers
 
 
-def test_oracle_searches_by_word_and_answers_in_json(
+def test_shown_identifiers_hide_the_objects_no_answer_showed_and_the_held_one(
     world_graph: WorldGraph, start_state: SymbolicState
 ) -> None:
     """
-    With the other signature the oracle asks for the same words, and its answers come in
-    the chosen format.
+    After a query for the knife, a plan may name the operator, the room the robot stands
+    in, the side table and the knife, but no other room, place or object, and not the
+    apple in the hand.
     """
+    state = replace(
+        start_state,
+        held_object_identifier="apple_1",
+        object_locations=start_state.object_locations
+        - {start_state.object_places["apple_1"]},
+    )
     drawn_instruction = drawn_instruction_of(
         world_graph=world_graph,
-        state=start_state,
-        sentence="Find an apple.",
-        plan_text='navigate(location="side_table_1")\nfind(object="apple")',
-        target_identifier="side_table_1",
-        situation_kind=SituationKind.CLEAN_MAP,
+        state=state,
+        sentence="Bring me the apple.",
+        plan_text='navigate(person="operator")\ngive(object="apple", person="operator")',
+        target_identifier="kitchen_1",
+        situation_kind=SituationKind.ROBOT_HOLDING_OBJECT,
     )
-    query = LocatedSearch(query="apple")
-
-    conversation = OracleTrajectoryBuilder(
+    episode = TaskBundle(
         world_graph=world_graph,
-        query_signature=QuerySignature.QUERY_AND_LOCATION,
-        response_format=WorldResponseFormat.JSON,
-    ).build_conversation(drawn_instruction=drawn_instruction)
-
-    assert conversation.exchanges == (
-        QueryExchange(
-            turn=QueryTurn(queries=(query,)),
-            responses=(
-                WorldQueryEngine(
-                    world_graph=world_graph,
-                    response_formatter=WorldResponseFormat.JSON.formatter,
-                )
-                .execute_query(query=query)
-                .text,
-            ),
-        ),
+        drawn_instruction=drawn_instruction,
+        conversation=OracleTrajectoryBuilder(
+            world_graph=world_graph
+        ).build_conversation(drawn_instruction=drawn_instruction),
     )
+
+    assert episode.shown_identifiers(
+        queries=[EqlQuery.from_object_word(word="knife")]
+    ) == {PersonName.OPERATOR, "kitchen_1", "side_table_1", "knife_1"}
 
 
 # %% export

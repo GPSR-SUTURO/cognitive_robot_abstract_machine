@@ -37,11 +37,7 @@ from cramspeech.planning_core.conversation import (
     ChatMarkup,
     MultiTurnChatFormatter,
 )
-from cramspeech.planning_core.world import (
-    QuerySignature,
-    WorldGraph,
-    WorldResponseFormat,
-)
+from cramspeech.planning_core.world import WorldGraph
 
 
 # %% mix
@@ -66,19 +62,17 @@ def general_chats() -> list[GeneralChat]:
     ]
 
 
-def test_mix_holds_the_episodes_in_its_variant_and_its_share_of_chats(
+def test_mix_holds_the_oracle_conversations_and_its_share_of_chats(
     episodes: list[TaskBundle], general_chats: list[GeneralChat]
 ) -> None:
     """
-    Each episode is rewritten by the oracle in the variant of the mix, and the general
-    chats make up their share of all chats.
+    Each episode is written by the oracle, and the general chats make up their share of
+    all chats.
     """
     mix = TrainingChatMix(
         episodes=episodes,
         general_chats=general_chats,
         general_chat_share=1 / 3,
-        query_signature=QuerySignature.QUERY_AND_LOCATION,
-        response_format=WorldResponseFormat.BULLET_LIST,
     )
     formatter = MultiTurnChatFormatter()
 
@@ -88,9 +82,7 @@ def test_mix_holds_the_episodes_in_its_variant_and_its_share_of_chats(
         *(
             formatter.render_conversation(
                 conversation=OracleTrajectoryBuilder(
-                    world_graph=episode.world_graph,
-                    query_signature=QuerySignature.QUERY_AND_LOCATION,
-                    response_format=WorldResponseFormat.BULLET_LIST,
+                    world_graph=episode.world_graph
                 ).build_conversation(drawn_instruction=episode.drawn_instruction)
             )
             for episode in episodes
@@ -188,29 +180,19 @@ def test_mix_short_of_general_chats_raises(
 
 
 # %% plan turns
-@pytest.mark.parametrize(
-    "response_format",
-    [WorldResponseFormat.COMPACT_ROOM_LINES, WorldResponseFormat.JSON],
-)
 def test_plan_turn_prompt_is_the_oracle_conversation_up_to_its_plan(
-    episodes: list[TaskBundle], response_format: WorldResponseFormat
+    episodes: list[TaskBundle],
 ) -> None:
     """
     The prompt of a plan turn followed by the plan of the oracle is the whole oracle
-    conversation in the variant.
+    conversation.
     """
     episode = episodes[0]
     conversation = OracleTrajectoryBuilder(
-        world_graph=episode.world_graph,
-        query_signature=QuerySignature.QUERY_AND_LOCATION,
-        response_format=response_format,
+        world_graph=episode.world_graph
     ).build_conversation(drawn_instruction=episode.drawn_instruction)
 
-    task = PlanTurnTask.from_episode(
-        episode=episode,
-        query_signature=QuerySignature.QUERY_AND_LOCATION,
-        response_format=response_format,
-    )
+    task = PlanTurnTask.from_episode(episode=episode)
 
     assert MultiTurnChatFormatter().render_conversation(conversation=conversation) == (
         f"{task.prompt}{conversation.plan_turn.render_text()}{ChatMarkup.MESSAGE_END}\n"

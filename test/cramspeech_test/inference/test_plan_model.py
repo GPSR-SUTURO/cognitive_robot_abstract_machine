@@ -7,7 +7,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from cramspeech.inference.plan_model import PlanModel
+from cramspeech.inference.plan_model import AgentTurnGrammar, PlanModel
+from llama_cpp import LlamaGrammar
 from cramspeech.planning_core.conversation import (
     ChatMessage,
     ChatRole,
@@ -17,6 +18,7 @@ from cramspeech.planning_core.conversation import (
     QueryExchange,
     QueryTurn,
 )
+from cramspeech.planning_core.eql import EqlQuery, WorldQueryEngine
 from cramspeech.planning_core.exceptions import (
     MalformedPlanStatement,
 )
@@ -24,17 +26,12 @@ from cramspeech.planning_core.plan_language import (
     InstructionPlan,
 )
 from cramspeech.planning_core.world import (
-    LocatedSearch,
     ObjectNode,
     PlaceCapability,
     PlaceNode,
-    QuerySignature,
     RoomKind,
     RoomNode,
     WorldGraph,
-    WorldQuery,
-    WorldQueryEngine,
-    WorldResponseFormat,
 )
 
 from ..dataset.language_model_stand_ins import LanguageModelWritingTurns
@@ -70,7 +67,7 @@ def test_model_queries_the_world_and_then_plans(kitchen: WorldGraph) -> None:
     The answer to a query goes back to the model in the next prompt, and the turn with
     the plan ends the conversation.
     """
-    query_turn = QueryTurn(queries=(WorldQuery(object_name="apple"),))
+    query_turn = QueryTurn(queries=(EqlQuery.from_object_word(word="apple"),))
     plan_turn = PlanTurn(
         plan=InstructionPlan.from_python_text(
             text='navigate(location="table_1")\npick_up(object="apple_1")'
@@ -90,7 +87,7 @@ def test_model_queries_the_world_and_then_plans(kitchen: WorldGraph) -> None:
         turn=query_turn,
         responses=(
             WorldQueryEngine(world_graph=kitchen)
-            .execute_query(query=WorldQuery(object_name="apple"))
+            .execute_query(query=EqlQuery.from_object_word(word="apple"))
             .text,
         ),
     )
@@ -105,41 +102,54 @@ def test_model_queries_the_world_and_then_plans(kitchen: WorldGraph) -> None:
     )
 
 
-def test_model_searches_in_the_variant_it_was_trained_on(kitchen: WorldGraph) -> None:
+def test_bad_query_gets_the_error_answer_and_the_model_plans_on(
+    kitchen: WorldGraph,
+) -> None:
     """
-    The model reads a call with a word and gets the answer in its answer format.
+    A query that is no EQL query of the tool is answered with the error text, which
+    reveals nothing, and the model can still plan afterwards.
     """
-    query = LocatedSearch(query="apple", location="kitchen")
-    query_turn = QueryTurn(queries=(query,))
+    bad_turn = QueryTurn(queries=(EqlQuery(eql="__import__('os')"),))
     plan_turn = PlanTurn(
-        plan=InstructionPlan.from_python_text(text='navigate(location="table_1")')
+        plan=InstructionPlan.from_python_text(text='navigate(location="kitchen_1")')
     )
-    plan_model = PlanModel(
-        model_path=Path("plan_model.gguf"),
-        query_signature=QuerySignature.QUERY_AND_LOCATION,
-        response_format=WorldResponseFormat.JSON,
-    )
+    plan_model = PlanModel(model_path=Path("plan_model.gguf"))
     plan_model.language_model = LanguageModelWritingTurns(
-        turns=[query_turn.render_text(), plan_turn.render_text()]
+        turns=[bad_turn.render_text(), plan_turn.render_text()]
     )
 
     conversation = plan_model.plan_instruction(
-        instruction="Go to the apple.", world_graph=kitchen, robot_location="kitchen_1"
+        instruction="Go to the kitchen.",
+        world_graph=kitchen,
+        robot_location="kitchen_1",
     )
 
     assert conversation.exchanges == (
-        QueryExchange(
-            turn=query_turn,
-            responses=(
-                WorldQueryEngine(
-                    world_graph=kitchen,
-                    response_formatter=WorldResponseFormat.JSON.formatter,
-                )
-                .execute_query(query=query)
-                .text,
-            ),
-        ),
+        QueryExchange(turn=bad_turn, responses=(WorldQueryEngine.error_text,)),
     )
+    assert conversation.plan_turn == plan_turn
+
+
+def test_grammar_compiles_and_the_planning_prompt_matches_the_tool() -> None:
+    """
+    The grammar loads in llama.cpp, every example query of the planning prompt is well
+    formed, and the prompt names every capability of a place.
+    """
+    prompt = MultiTurnChatFormatter.planning_prompt
+    examples = [
+        line.split(": ", 1)[1] for line in prompt.splitlines() if line.startswith("- ")
+    ]
+
+    LlamaGrammar.from_string(
+        AgentTurnGrammar(
+            revealed_location_identifiers=frozenset({"kitchen_1"})
+        ).to_gbnf_text(),
+        verbose=False,
+    )
+
+    assert len(examples) == 4
+    assert all(EqlQuery(eql=example).is_well_formed for example in examples)
+    assert all(capability in prompt for capability in PlaceCapability)
 
 
 def test_turns_are_sampled_at_the_planning_temperature(kitchen: WorldGraph) -> None:
@@ -148,7 +158,7 @@ def test_turns_are_sampled_at_the_planning_temperature(kitchen: WorldGraph) -> N
     still answered greedily.
     """
     plan_model = PlanModel(model_path=Path("plan_model.gguf"), planning_temperature=0.7)
-    query_turn = QueryTurn(queries=(WorldQuery(object_name="apple"),))
+    query_turn = QueryTurn(queries=(EqlQuery.from_object_word(word="apple"),))
     plan_turn = PlanTurn(
         plan=InstructionPlan.from_python_text(text='navigate(location="table_1")')
     )

@@ -223,7 +223,8 @@ class ConversationScorer:
         :param conversation: What the planner wrote.
         :return: What running its plan on the truth of the world showed, where a step
             that names a room or place no answer of the conversation showed, and not
-            where the robot stands, names something unrevealed.
+            where the robot stands, or an object by its identifier that no answer
+            showed, names something unrevealed. A plan may name any object by its word.
         """
         if isinstance(conversation, PlanLanguageError):
             return UnreadablePlan(error=conversation)

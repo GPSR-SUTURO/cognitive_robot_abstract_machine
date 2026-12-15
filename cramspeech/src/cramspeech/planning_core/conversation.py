@@ -10,11 +10,14 @@ import re
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass
 from enum import StrEnum
+from pathlib import Path
 
 from krrood.patterns.caching import memoize
 from krrood.patterns.classproperty import classproperty
+from krrood.patterns.path_enumeration import PathEnumeration
 from typing_extensions import Self, Sequence
 
+from cramspeech.planning_core.eql import EqlQuery
 from cramspeech.planning_core.exceptions import (
     MalformedToolCall,
     PlanLanguageError,
@@ -23,14 +26,21 @@ from cramspeech.planning_core.plan_language import (
     InstructionPlan,
     PlanStep,
 )
-from cramspeech.planning_core.world import (
-    WorldGraph,
-    WorldLookup,
-    WorldQuery,
-)
+from cramspeech.planning_core.world import WorldGraph
 
 
 # %% vocabulary
+class PlanningResourcePath(PathEnumeration):
+    """
+    The data files of planning.
+    """
+
+    PLANNING_PROMPT = Path(__file__).parent / "resources" / "planning_prompt.md"
+    """
+    What the system message tells the model about its task and the world query tool.
+    """
+
+
 class ChatRole(StrEnum):
     """
     Who writes a message of a conversation, in the chat format of Qwen.
@@ -133,7 +143,8 @@ class ToolName(StrEnum):
 
     QUERY_WORLD = "query_world"
     """
-    Asks for the places of the world that a :class:`WorldLookup` selects.
+    Asks for the rooms, places or objects of the world that an :class:`EqlQuery`
+    selects.
     """
 
 
@@ -150,6 +161,11 @@ class ToolCallField(StrEnum):
     ARGUMENTS = "arguments"
     """
     The arguments of the call, by name.
+    """
+
+    EQL = "eql"
+    """
+    The only argument of the world query tool, a query of the entity query language.
     """
 
 
@@ -169,19 +185,9 @@ class TurnTextPart(StrEnum):
     The tool calls or the plan after the reasoning.
     """
 
-    ARGUMENTS = "arguments"
+    EQL = "eql"
     """
-    Every argument of one tool call.
-    """
-
-    ARGUMENT_NAME = "argument_name"
-    """
-    The name of one argument of a tool call.
-    """
-
-    ARGUMENT_VALUE = "argument_value"
-    """
-    The quoted value of one argument of a tool call.
+    The quoted query of one tool call.
     """
 
 
@@ -210,12 +216,10 @@ class AssistantTurn(ABC):
         *,
         body: str,
         reasoning: str | None,
-        lookup_type: type[WorldLookup],
     ) -> Self | PlanLanguageError:
         """
         :param body: The tool calls or the plan of a turn, without the reasoning.
         :param reasoning: The reasoning in front of the body, if any.
-        :param lookup_type: The arguments a call of the world query tool takes.
         :return: The turn, or why the body is not one.
         """
 
@@ -254,12 +258,10 @@ class AssistantTurn(ABC):
         *,
         text: str,
         reasoning_format: ReasoningFormat = ReasoningFormat.NONE,
-        lookup_type: type[WorldLookup] = WorldQuery,
     ) -> AssistantTurn | PlanLanguageError:
         """
         :param text: One turn as the model wrote it.
         :param reasoning_format: Whether the text may begin with reasoning.
-        :param lookup_type: The arguments a call of the world query tool takes.
         :return: The turn, or why the text is not one.
         """
         reasoning, body = None, text
@@ -268,12 +270,8 @@ class AssistantTurn(ABC):
             reasoning = thought[TurnTextPart.REASONING]
             body = thought[TurnTextPart.BODY]
         if body.startswith(ChatMarkup.TOOL_CALL_START):
-            return QueryTurn.read_body(
-                body=body, reasoning=reasoning, lookup_type=lookup_type
-            )
-        return PlanTurn.read_body(
-            body=body, reasoning=reasoning, lookup_type=lookup_type
-        )
+            return QueryTurn.read_body(body=body, reasoning=reasoning)
+        return PlanTurn.read_body(body=body, reasoning=reasoning)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -282,7 +280,7 @@ class QueryTurn(AssistantTurn):
     A turn that calls the world query tool, once per query.
     """
 
-    queries: tuple[WorldLookup, ...]
+    queries: tuple[EqlQuery, ...]
     """
     The queries in the order the model asks them.
     """
@@ -291,19 +289,16 @@ class QueryTurn(AssistantTurn):
         return "\n".join(self.render_tool_call(query=query) for query in self.queries)
 
     @staticmethod
-    def render_tool_call(*, query: WorldLookup) -> str:
+    def render_tool_call(*, query: EqlQuery) -> str:
         """
         :param query: A query of the turn.
-        :return: The call of the world query tool with the arguments the query sets,
-            as the chat template of Qwen writes it.
+        :return: The call of the world query tool with the query as its argument, as
+            the chat template of Qwen writes it.
         """
-        arguments = {
-            name: value for name, value in asdict(query).items() if value is not None
-        }
         call = json.dumps(
             {
                 ToolCallField.NAME: ToolName.QUERY_WORLD,
-                ToolCallField.ARGUMENTS: arguments,
+                ToolCallField.ARGUMENTS: asdict(query),
             },
             ensure_ascii=False,
         )
@@ -313,27 +308,23 @@ class QueryTurn(AssistantTurn):
     @memoize
     def call_pattern(cls) -> re.Pattern[str]:
         """
-        The JSON line of one call of the world query tool, with string arguments.
+        The JSON line of one call of the world query tool with the query as its only
+        argument, with any white space between the JSON tokens.
         """
-        start = re.escape(
-            f'{{"{ToolCallField.NAME}": "{ToolName.QUERY_WORLD}", '
-            f'"{ToolCallField.ARGUMENTS}": {{'
+        tokens = (
+            r"\{",
+            f'"{ToolCallField.NAME}"',
+            ":",
+            f'"{ToolName.QUERY_WORLD}"',
+            ",",
+            f'"{ToolCallField.ARGUMENTS}"',
+            r":\s*\{",
+            f'"{ToolCallField.EQL}"',
+            ":",
+            f"(?P<{TurnTextPart.EQL}>{PlanStep.quoted_value_pattern})",
+            r"\}\s*\}",
         )
-        argument = rf'"\w+": {PlanStep.quoted_value_pattern}'
-        return re.compile(
-            rf"{start}(?P<{TurnTextPart.ARGUMENTS}>{argument}(?:, {argument})*)?\}}\}}"
-        )
-
-    @classproperty
-    @memoize
-    def argument_pattern(cls) -> re.Pattern[str]:
-        """
-        One argument of a call of the world query tool.
-        """
-        return re.compile(
-            rf'"(?P<{TurnTextPart.ARGUMENT_NAME}>\w+)": '
-            rf"(?P<{TurnTextPart.ARGUMENT_VALUE}>{PlanStep.quoted_value_pattern})"
-        )
+        return re.compile(r"\s*".join(tokens))
 
     @classmethod
     def read_body(
@@ -341,7 +332,6 @@ class QueryTurn(AssistantTurn):
         *,
         body: str,
         reasoning: str | None,
-        lookup_type: type[WorldLookup],
     ) -> Self | PlanLanguageError:
         lines = body.split("\n")
         if (
@@ -350,38 +340,22 @@ class QueryTurn(AssistantTurn):
             or any(line != ChatMarkup.TOOL_CALL_END for line in lines[2::3])
         ):
             return MalformedToolCall(tool_call_text=body)
-        queries = [
-            cls.read_call(line=line, lookup_type=lookup_type) for line in lines[1::3]
-        ]
+        queries = [cls.read_call(line=line) for line in lines[1::3]]
         if None in queries:
             return MalformedToolCall(tool_call_text=body)
         return cls(reasoning=reasoning, queries=tuple(queries))
 
     @classmethod
-    def read_call(
-        cls, *, line: str, lookup_type: type[WorldLookup]
-    ) -> WorldLookup | None:
+    def read_call(cls, *, line: str) -> EqlQuery | None:
         """
         :param line: The JSON line of one tool call.
-        :param lookup_type: The arguments a call of the world query tool takes.
         :return: The query it asks, or none if it is no call of the world query tool
-            with distinct arguments that make a lookup of that type.
+            with the query as its only argument.
         """
         call = cls.call_pattern.fullmatch(line)
         if call is None:
             return None
-        matches = list(
-            cls.argument_pattern.finditer(call[TurnTextPart.ARGUMENTS] or "")
-        )
-        arguments = {
-            match[TurnTextPart.ARGUMENT_NAME]: json.loads(
-                match[TurnTextPart.ARGUMENT_VALUE]
-            )
-            for match in matches
-        }
-        if len(arguments) != len(matches):
-            return None
-        return lookup_type.from_arguments(arguments=arguments)
+        return EqlQuery(eql=json.loads(call[TurnTextPart.EQL]))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -404,7 +378,6 @@ class PlanTurn(AssistantTurn):
         *,
         body: str,
         reasoning: str | None,
-        lookup_type: type[WorldLookup],
     ) -> Self | PlanLanguageError:
         plan = InstructionPlan.read_python_text(text=body)
         if isinstance(plan, PlanLanguageError):
@@ -458,7 +431,7 @@ class PlanningConversation:
     """
 
     @property
-    def queries(self) -> tuple[WorldLookup, ...]:
+    def queries(self) -> tuple[EqlQuery, ...]:
         """
         Every query of the conversation, in the order the model asks them.
         """
@@ -545,15 +518,18 @@ class MultiTurnChatFormatter:
     Writes conversations as the chat template of Qwen writes them.
     """
 
-    system_prompt: str | None = None
-    """
-    The system message in front of the conversation, or none to leave it out.
-    """
-
     reasoning_format: ReasoningFormat = ReasoningFormat.NONE
     """
     Whether the assistant turns hold their reasoning.
     """
+
+    @classproperty
+    @memoize
+    def planning_prompt(cls) -> str:
+        """
+        The system message of a planning conversation.
+        """
+        return PlanningResourcePath.PLANNING_PROMPT.read_text().strip()
 
     def render_conversation(self, *, conversation: PlanningConversation) -> str:
         """
@@ -592,7 +568,7 @@ class MultiTurnChatFormatter:
 
     def render_chat_prompt(self, *, messages: Sequence[ChatMessage]) -> str:
         """
-        :param messages: The messages so far, without the system message.
+        :param messages: The messages so far.
         :return: The text of :meth:`render_parts` and the opening of the next assistant
             turn.
         """
@@ -633,15 +609,16 @@ class MultiTurnChatFormatter:
         :param instruction: What the operator says.
         :param robot_location: The room or place the robot stands at.
         :param exchanges: The queries so far and their answers.
-        :return: The user message that names where the robot stands and the
-            instruction, then each turn of queries and one user
-            message with the answers to its calls.
+        :return: The system message with the planning prompt, the user message that
+            names where the robot stands and the instruction, then each turn of
+            queries and one user message with the answers to its calls.
         """
         messages = [
+            ChatMessage(role=ChatRole.SYSTEM, text=self.planning_prompt),
             ChatMessage(
                 role=ChatRole.USER,
                 text=f"{PromptHeader.ROBOT_LOCATION}: {robot_location}\n{instruction}",
-            )
+            ),
         ]
         for exchange in exchanges:
             messages.append(
@@ -666,19 +643,14 @@ class MultiTurnChatFormatter:
 
     def render_parts(self, *, messages: Sequence[ChatMessage]) -> list[ChatTextPart]:
         """
-        :param messages: Messages of a chat, without the system message.
-        :return: The system message, if any, and the messages, each opened by its tag
-            and role and closed by its end tag and a line feed. Only the text and the
-            end tag of an assistant message are learned.
+        :param messages: Messages of a chat.
+        :return: The messages, each opened by its tag and role and closed by its end
+            tag and a line feed. Only the text and the end tag of an assistant message
+            are learned.
         """
-        system_messages = (
-            ()
-            if self.system_prompt is None
-            else (ChatMessage(role=ChatRole.SYSTEM, text=self.system_prompt),)
-        )
         return [
             part
-            for message in (*system_messages, *messages)
+            for message in messages
             for part in (
                 ChatTextPart(
                     text=f"{ChatMarkup.MESSAGE_START}{message.role}\n",

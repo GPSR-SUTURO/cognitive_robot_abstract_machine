@@ -7,15 +7,13 @@ it has seen.
 from __future__ import annotations
 
 import json
-from dataclasses import MISSING, dataclass, fields
+from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 from functools import cached_property
-from itertools import combinations
 from pathlib import Path
 
 from krrood.patterns.classproperty import classproperty
 from llama_cpp import Llama, LlamaGrammar
-from typing_extensions import Any, get_args, get_type_hints
 
 from cramspeech.planning_core.conversation import (
     AssistantTurn,
@@ -32,6 +30,7 @@ from cramspeech.planning_core.conversation import (
     ToolCallField,
     ToolName,
 )
+from cramspeech.planning_core.eql import EqlQuery, WorldQueryEngine
 from cramspeech.planning_core.exceptions import (
     PlanLanguageError,
 )
@@ -40,14 +39,7 @@ from cramspeech.planning_core.plan_language import (
     PlanKeyword,
     PlanStep,
 )
-from cramspeech.planning_core.world import (
-    QuerySignature,
-    WorldGraph,
-    WorldLookup,
-    WorldQuery,
-    WorldQueryEngine,
-    WorldResponseFormat,
-)
+from cramspeech.planning_core.world import WorldGraph
 
 
 # %% Completions
@@ -93,9 +85,9 @@ class GrammarRule(StrEnum):
     One or more calls of the world query tool.
     """
 
-    QUERY_ARGUMENTS = "query-arguments"
+    QUERY = "query"
     """
-    The arguments of one query, in the order of the fields of its lookup type.
+    The query text of one call of the world query tool.
     """
 
     PLAN = "plan"
@@ -134,11 +126,6 @@ class AgentTurnGrammar:
     revealed_location_identifiers: frozenset[str]
     """
     The rooms and places a plan may name. At least one.
-    """
-
-    lookup_type: type[WorldLookup] = WorldQuery
-    """
-    The arguments a call of the world query tool takes.
     """
 
     allow_thinking: bool = False
@@ -190,7 +177,9 @@ class AgentTurnGrammar:
             ),
             GrammarRule.THINK: f"{think_start} [^<]* {think_end}",
             GrammarRule.TOOL_CALLS: self.tool_call_rule(),
-            GrammarRule.QUERY_ARGUMENTS: self.query_arguments_rule(),
+            GrammarRule.QUERY: EqlQuery.grammar_rule(
+                literal=lambda text: self.literal(text=text)
+            ),
             GrammarRule.PLAN: (
                 f"{GrammarRule.COMMAND} ({blank_line} {GrammarRule.COMMAND})"
                 f"{{0,{InstructionPlan.maximum_command_count - 1}}}"
@@ -221,67 +210,13 @@ class AgentTurnGrammar:
         """
         start = self.literal(
             text=f'{ChatMarkup.TOOL_CALL_START}\n{{"{ToolCallField.NAME}": '
-            f'"{ToolName.QUERY_WORLD}", "{ToolCallField.ARGUMENTS}": {{'
+            f'"{ToolName.QUERY_WORLD}", "{ToolCallField.ARGUMENTS}": '
+            f'{{"{ToolCallField.EQL}": "'
         )
-        end = self.literal(text=f"}}}}\n{ChatMarkup.TOOL_CALL_END}")
+        end = self.literal(text=f'"}}}}\n{ChatMarkup.TOOL_CALL_END}')
         line_feed = self.literal(text="\n")
-        has_required_argument = any(
-            lookup_field.default is MISSING for lookup_field in fields(self.lookup_type)
-        )
-        arguments = GrammarRule.QUERY_ARGUMENTS + ("" if has_required_argument else "?")
-        call = f"{start} {arguments} {end}"
+        call = f"{start} {GrammarRule.QUERY} {end}"
         return f"{call} ({line_feed} {call}){{0,{self.maximum_turn_query_count - 1}}}"
-
-    def query_arguments_rule(self) -> str:
-        """
-        :return: Every non-empty selection of the arguments of :attr:`lookup_type`
-            that holds all required ones, in the order of its fields, an argument typed
-            by an enumeration taking only its values.
-        """
-        types = get_type_hints(self.lookup_type)
-        lookup_fields = fields(self.lookup_type)
-        optional_names = [
-            lookup_field.name
-            for lookup_field in lookup_fields
-            if lookup_field.default is not MISSING
-        ]
-        separator = self.literal(text=", ")
-        selections = [
-            [
-                f"{self.literal(text=json.dumps(lookup_field.name) + ': ')} "
-                f"{self.value_rule(value_type=types[lookup_field.name])}"
-                for lookup_field in lookup_fields
-                if lookup_field.default is MISSING or lookup_field.name in chosen
-            ]
-            for size in range(len(optional_names) + 1)
-            for chosen in combinations(optional_names, size)
-        ]
-        return " | ".join(
-            f"({f' {separator} '.join(selection)})"
-            for selection in selections
-            if selection
-        )
-
-    def value_rule(self, *, value_type: Any) -> str:
-        """
-        :param value_type: The type of a filter, which may include an enumeration.
-        :return: The quoted values of the enumeration, or any string.
-        """
-        enumerations = [
-            argument
-            for argument in get_args(value_type)
-            if isinstance(argument, type) and issubclass(argument, StrEnum)
-        ]
-        if not enumerations:
-            return GrammarRule.STRING
-        return (
-            "("
-            + " | ".join(
-                self.literal(text=json.dumps(member.value))
-                for member in enumerations[0]
-            )
-            + ")"
-        )
 
     def step_rule(self, *, step_class: type[PlanStep]) -> str:
         """
@@ -382,16 +317,6 @@ class PlanModel(InstructionPlanner, QuestionAnswerer):
     Whether a turn may begin with reasoning.
     """
 
-    query_signature: QuerySignature = QuerySignature.FILTERS
-    """
-    The arguments the world query tool takes, as the model was trained on them.
-    """
-
-    response_format: WorldResponseFormat = WorldResponseFormat.COMPACT_ROOM_LINES
-    """
-    How the answers of the world query tool look, as the model was trained on them.
-    """
-
     planning_temperature: float = 0.0
     """
     The temperature the turns of a plan are sampled at. Zero always takes the likeliest
@@ -444,7 +369,6 @@ class PlanModel(InstructionPlanner, QuestionAnswerer):
         engine = WorldQueryEngine(
             world_graph=world_graph,
             open_containers=open_containers,
-            response_formatter=self.response_format.formatter,
             revealed_location_identifiers={robot_location},
         )
         exchanges: tuple[QueryExchange, ...] = ()
@@ -459,7 +383,6 @@ class PlanModel(InstructionPlanner, QuestionAnswerer):
                     revealed_location_identifiers=frozenset(
                         engine.revealed_location_identifiers
                     ),
-                    lookup_type=self.query_signature.lookup_type,
                     allow_thinking=self.reasoning_format is ReasoningFormat.THINK_TAGS,
                     allow_queries=len(exchanges) < self.maximum_query_turn_count,
                 ),
@@ -498,7 +421,6 @@ class PlanModel(InstructionPlanner, QuestionAnswerer):
                 grammar=LlamaGrammar.from_string(grammar.to_gbnf_text(), verbose=False),
             ),
             reasoning_format=self.reasoning_format,
-            lookup_type=self.query_signature.lookup_type,
         )
 
     def answer_question(self, *, question: str) -> str:

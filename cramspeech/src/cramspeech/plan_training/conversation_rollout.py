@@ -28,11 +28,7 @@ from cramspeech.planning_core.conversation import (
 from cramspeech.planning_core.exceptions import (
     PlanLanguageError,
 )
-from cramspeech.planning_core.world import (
-    QuerySignature,
-    WorldQueryEngine,
-    WorldResponseFormat,
-)
+from cramspeech.planning_core.eql import WorldQueryEngine
 
 
 # %% language model
@@ -144,16 +140,6 @@ class ConversationRolloutRunner:
     The tokenizer of the model.
     """
 
-    query_signature: QuerySignature = QuerySignature.FILTERS
-    """
-    The arguments the world query tool takes.
-    """
-
-    response_format: WorldResponseFormat = WorldResponseFormat.COMPACT_ROOM_LINES
-    """
-    How the answers of the world query tool look.
-    """
-
     maximum_query_turn_count: int = 8
     """
     The most turns of queries before the model has to write the plan.
@@ -224,7 +210,6 @@ class ConversationRolloutRunner:
             engine=WorldQueryEngine(
                 world_graph=state.believed_world_graph(world_graph=episode.world_graph),
                 open_containers=state.open_containers,
-                response_formatter=self.response_format.formatter,
                 revealed_location_identifiers={state.robot_location},
             ),
             prompt_text=prompt_text,
@@ -240,8 +225,7 @@ class ConversationRolloutRunner:
         """
         rollout.add_tokens(token_ids=token_ids, is_written_by_model=True)
         turn = AssistantTurn.read_text(
-            text=self.tokenizer.decode_tokens(token_ids=token_ids),
-            lookup_type=self.query_signature.lookup_type,
+            text=self.tokenizer.decode_tokens(token_ids=token_ids)
         )
         if isinstance(turn, PlanLanguageError):
             rollout.conversation = turn

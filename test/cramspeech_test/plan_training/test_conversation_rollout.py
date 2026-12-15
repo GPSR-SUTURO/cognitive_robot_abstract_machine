@@ -26,11 +26,7 @@ from cramspeech.planning_core.conversation import (
 from cramspeech.planning_core.exceptions import (
     PlanLanguageError,
 )
-from cramspeech.planning_core.world import (
-    QuerySignature,
-    WorldGraph,
-    WorldResponseFormat,
-)
+from cramspeech.planning_core.world import WorldGraph
 
 from ..dataset.language_model_stand_ins import CharacterTokenizer, GeneratorWritingTurns
 
@@ -53,13 +49,9 @@ def episode(catalog: CommandCatalog, command_world: WorldGraph) -> TaskBundle:
 @pytest.fixture
 def runner() -> ConversationRolloutRunner:
     """
-    :return: A runner in the variant of the located search with compact answers.
+    :return: A runner over characters.
     """
-    return ConversationRolloutRunner(
-        tokenizer=CharacterTokenizer(),
-        query_signature=QuerySignature.QUERY_AND_LOCATION,
-        response_format=WorldResponseFormat.COMPACT_ROOM_LINES,
-    )
+    return ConversationRolloutRunner(tokenizer=CharacterTokenizer())
 
 
 # %% rollouts
@@ -71,9 +63,7 @@ def test_rollout_of_the_oracle_turns_is_the_oracle_conversation(
     reward the scorer gives that conversation, and only its turns are its own.
     """
     conversation = OracleTrajectoryBuilder(
-        world_graph=episode.world_graph,
-        query_signature=QuerySignature.QUERY_AND_LOCATION,
-        response_format=WorldResponseFormat.COMPACT_ROOM_LINES,
+        world_graph=episode.world_graph
     ).build_conversation(drawn_instruction=episode.drawn_instruction)
     turns = [exchange.turn.render_text() for exchange in conversation.exchanges]
     turns.append(conversation.plan_turn.render_text())

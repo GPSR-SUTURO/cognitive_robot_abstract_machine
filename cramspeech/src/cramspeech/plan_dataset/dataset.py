@@ -41,13 +41,8 @@ from cramspeech.planning_core.plan_language import (
     PlanKeyword,
     PlanStep,
 )
-from cramspeech.planning_core.world import (
-    QuerySignature,
-    WorldGraph,
-    WorldLookup,
-    WorldQueryEngine,
-    WorldResponseFormat,
-)
+from cramspeech.planning_core.eql import EqlQuery, WorldQueryEngine
+from cramspeech.planning_core.world import WorldGraph
 
 
 # %% oracle
@@ -63,16 +58,6 @@ class OracleTrajectoryBuilder:
     The world as the map of the episode shows it.
     """
 
-    query_signature: QuerySignature = QuerySignature.FILTERS
-    """
-    The arguments the world query tool takes.
-    """
-
-    response_format: WorldResponseFormat = WorldResponseFormat.COMPACT_ROOM_LINES
-    """
-    How the answers of the world query tool look.
-    """
-
     def build_conversation(
         self, *, drawn_instruction: DrawnInstruction
     ) -> PlanningConversation:
@@ -86,7 +71,6 @@ class OracleTrajectoryBuilder:
         engine = WorldQueryEngine(
             world_graph=state.believed_world_graph(world_graph=self.world_graph),
             open_containers=state.open_containers,
-            response_formatter=self.response_format.formatter,
             revealed_location_identifiers={robot_location},
         )
         steps = drawn_instruction.plan.steps
@@ -129,7 +113,7 @@ class OracleTrajectoryBuilder:
         engine: WorldQueryEngine,
         location: str,
         later_steps: tuple[PlanStep, ...],
-    ) -> WorldLookup:
+    ) -> EqlQuery:
         """
         :param engine: The query tool of the conversation.
         :param location: A room or place that no answer has named yet.
@@ -142,44 +126,36 @@ class OracleTrajectoryBuilder:
             for query in self.candidate_queries(
                 location=location, later_steps=later_steps
             )
-            if location
-            in {
-                identifier
-                for match in engine.find_matches(query=query)[
-                    : engine.maximum_returned_places
-                ]
-                for identifier in (match.room.identifier, match.place.identifier)
-            }
+            if location in engine.answer_query(query=query).location_identifiers
         )
 
     def candidate_queries(
         self, *, location: str, later_steps: tuple[PlanStep, ...]
-    ) -> list[WorldLookup]:
+    ) -> list[EqlQuery]:
         """
         :param location: A room or place to reveal.
         :param later_steps: The steps after the one that names the location.
         :return: The object the plan looks for or takes there, then the words for the
             location from its type to its identifier, which always reveals it.
         """
-        lookup_type = self.query_signature.lookup_type
         queries = []
         object_word = self.searched_object_word(later_steps=later_steps)
         if object_word is not None:
-            queries.append(lookup_type.from_object_word(word=object_word))
+            queries.append(EqlQuery.from_object_word(word=object_word))
         if location in self.world_graph.rooms_by_identifier:
             room = self.world_graph.rooms_by_identifier[location]
             return [
                 *queries,
-                lookup_type.from_room_word(word=room.kind),
-                lookup_type.from_room_word(word=location),
+                EqlQuery.from_room_word(word=room.kind),
+                EqlQuery.from_room_word(word=location),
             ]
         place = self.world_graph.places_by_identifier[location]
         room = self.world_graph.rooms_by_identifier[place.room_identifier]
         return [
             *queries,
-            lookup_type.from_place_words(place_word=place.label),
-            lookup_type.from_place_words(place_word=place.label, room_word=room.kind),
-            lookup_type.from_place_words(place_word=location),
+            EqlQuery.from_place_words(place_word=place.label),
+            EqlQuery.from_place_words(place_word=place.label, room_word=room.kind),
+            EqlQuery.from_place_words(place_word=location),
         ]
 
     def searched_object_word(self, *, later_steps: tuple[PlanStep, ...]) -> str | None:
@@ -269,12 +245,12 @@ class TaskBundle:
     The queries of the oracle, their answers and the plan.
     """
 
-    def shown_identifiers(self, *, queries: Sequence[WorldLookup]) -> frozenset[str]:
+    def shown_identifiers(self, *, queries: Sequence[EqlQuery]) -> frozenset[str]:
         """
         :param queries: The queries of a planner, in order.
         :return: The identifiers a plan may name after them: those of the drawn
-            instruction, without the rooms and places that no answer showed and the
-            robot does not stand at.
+            instruction, without the rooms, places and objects that no answer showed
+            and the robot does not stand at, the held objects included.
         """
         state = self.drawn_instruction.state
         engine = WorldQueryEngine(
@@ -284,11 +260,13 @@ class TaskBundle:
         )
         for query in queries:
             engine.execute_query(query=query)
-        hidden_locations = (
+        hidden_identifiers = (
             self.world_graph.rooms_by_identifier.keys()
             | self.world_graph.places_by_identifier.keys()
-        ) - engine.revealed_location_identifiers
-        return self.drawn_instruction.allowed_identifiers - hidden_locations
+            | self.world_graph.objects_by_identifier.keys()
+            | {item.identifier for item in self.world_graph.held_objects}
+        ) - (engine.revealed_location_identifiers | engine.revealed_object_identifiers)
+        return self.drawn_instruction.allowed_identifiers - hidden_identifiers
 
     def to_json_line(self) -> str:
         """

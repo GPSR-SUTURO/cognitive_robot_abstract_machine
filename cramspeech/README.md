@@ -48,13 +48,14 @@ listening raises `MicrophoneStopped` when the device stops delivering audio.
 
 `PlanModel` turns a spoken instruction into a plan with a language model in GGUF format, run by
 [llama.cpp](https://github.com/ggml-org/llama.cpp). Before it names a room or a place, the model
-looks it up with the world query tool:
+looks it up with the world query tool, which takes one EQL query such as
+`query_world(eql="an(entity(item).where(contains(item.names, 'apple')))")`:
 
 ```python
 from pathlib import Path
 
 from cramspeech.inference.plan_model import PlanModel
-from cramspeech.plan_dataset.exceptions import PlanLanguageError
+from cramspeech.planning_core.exceptions import PlanLanguageError
 
 plan_model = PlanModel(model_path=Path("plan-q4.gguf"))
 
@@ -72,7 +73,8 @@ print(conversation.plan_turn.plan.to_python_text())
 ```
 
 - Each turn is held by a grammar to calls of the world query tool or a plan in the plan
-  language. A plan names only the robot location and the rooms and places an answer showed.
+  language. A plan names only the robot location and the rooms, places and objects an answer
+  showed, and may name any object by its word.
 - After `maximum_query_turn_count` turns of queries, the model has to give the plan.
 - The model is loaded on the first instruction and then kept.
 - A turn that reaches `maximum_turn_token_count` is cut off, and `plan_instruction` returns why
@@ -119,10 +121,10 @@ print(summary.goal_success_share, summary.mean_reward, summary.mean_query_count)
 print(GeneralQuestionSuite.from_resource().measure_correct_share(answerer=plan_model))
 ```
 
-- A plan may name a room or place only where the robot stands or after an answer showed it.
+- A plan may name a room, place or object identifier only where the robot stands or after an
+  answer showed it.
 - A plan may make as many queries as the oracle conversation of its episode without losing reward.
-- `gpsr-evaluate` does the same for a GGUF file and writes the result as JSON. Give it the
-  `--query-signature` and `--response-format` the model was trained with.
+- `gpsr-evaluate` does the same for a GGUF file and writes the result as JSON.
 
 ## Training
 
@@ -160,8 +162,8 @@ HIP_VISIBLE_DEVICES=0 ~/.envs/unsloth/bin/python -m cramspeech.plan_training.rl 
   oracle, from the file `gpsr-plan-turn-tasks` writes. It teaches the model to stop asking, so
   `conversation` is the mode to use.
 - The world query tool needs `rdflib` and `inflection` in the Unsloth environment.
-- `--query-signature` and `--response-format` of `gpsr-training-chats` choose the variant of the
-  world query tool. `PlanModel` and `gpsr-evaluate` must get the same.
+- Models trained on the former world query tool, with its arguments `query` and `location` and
+  its `--query-signature` and `--response-format` flags, have to be fine-tuned again.
 - The model learns only the assistant turns: the instruction, the tool answers and the general
   questions are masked out of the loss.
 - To see whether the model learns the chats by heart, write chats of the validation split with

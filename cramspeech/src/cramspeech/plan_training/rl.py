@@ -50,10 +50,6 @@ from cramspeech.plan_training.sft import (
     TrainingOptimizer,
 )
 from cramspeech.plan_training.training_chats import PlanTurnReward, PlanTurnTask
-from cramspeech.planning_core.world import (
-    QuerySignature,
-    WorldResponseFormat,
-)
 
 
 # %% settings
@@ -182,16 +178,6 @@ class ConversationReinforcementConfiguration(ReinforcementConfiguration):
     episode_count: int = 1000
     """
     How many episodes to use.
-    """
-
-    query_signature: QuerySignature = QuerySignature.FILTERS
-    """
-    The arguments the world query tool takes, as the model was fine-tuned on them.
-    """
-
-    response_format: WorldResponseFormat = WorldResponseFormat.COMPACT_ROOM_LINES
-    """
-    How the answers of the world query tool look, as the model was fine-tuned on them.
     """
 
     maximum_query_turn_count: int = 8
@@ -614,8 +600,6 @@ class ConversationReinforcement(PlanModelReinforcement):
             )
         runner = ConversationRolloutRunner(
             tokenizer=HuggingFaceTextTokenizer(tokenizer=tokenizer),
-            query_signature=configuration.query_signature,
-            response_format=configuration.response_format,
             maximum_query_turn_count=configuration.maximum_query_turn_count,
         )
         episodes_by_prompt: dict[str, TaskBundle] = {}

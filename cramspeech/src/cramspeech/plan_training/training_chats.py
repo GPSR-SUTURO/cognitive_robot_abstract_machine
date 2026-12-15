@@ -38,11 +38,7 @@ from cramspeech.planning_core.conversation import (
     ChatTextPart,
     MultiTurnChatFormatter,
 )
-from cramspeech.planning_core.world import (
-    QuerySignature,
-    WorldGraph,
-    WorldResponseFormat,
-)
+from cramspeech.planning_core.world import WorldGraph
 
 
 # %% files
@@ -151,19 +147,13 @@ class PlanTurnTask(JsonLineRecord):
         cls,
         *,
         episode: TaskBundle,
-        query_signature: QuerySignature = QuerySignature.FILTERS,
-        response_format: WorldResponseFormat = WorldResponseFormat.COMPACT_ROOM_LINES,
     ) -> Self:
         """
         :param episode: The episode whose oracle conversation ends in the plan turn.
-        :param query_signature: The arguments the world query tool takes.
-        :param response_format: How the answers of the world query tool look.
-        :return: The plan turn of the oracle conversation, rewritten in the variant.
+        :return: The plan turn of the oracle conversation.
         """
         conversation = OracleTrajectoryBuilder(
-            world_graph=episode.world_graph,
-            query_signature=query_signature,
-            response_format=response_format,
+            world_graph=episode.world_graph
         ).build_conversation(drawn_instruction=episode.drawn_instruction)
         return cls(
             prompt=MultiTurnChatFormatter().render_prompt(
@@ -235,8 +225,7 @@ class PlanTurnReward:
 @dataclass(kw_only=True)
 class TrainingChatMix:
     """
-    The oracle conversations of episodes, written in one variant of the world query
-    tool, mixed with a share of general chats.
+    The oracle conversations of episodes, mixed with a share of general chats.
     """
 
     episodes: Sequence[TaskBundle]
@@ -252,16 +241,6 @@ class TrainingChatMix:
     general_chat_share: float
     """
     The share of general chats among all chats of the mix, below one.
-    """
-
-    query_signature: QuerySignature = QuerySignature.FILTERS
-    """
-    The arguments the world query tool takes in the conversations.
-    """
-
-    response_format: WorldResponseFormat = WorldResponseFormat.COMPACT_ROOM_LINES
-    """
-    How the answers of the world query tool look in the conversations.
     """
 
     formatter: MultiTurnChatFormatter = field(default_factory=MultiTurnChatFormatter)
@@ -283,8 +262,8 @@ class TrainingChatMix:
 
     def render_chats(self) -> list[TrainingChat]:
         """
-        :return: The oracle conversation of every episode, rewritten in the variant of
-            the mix, then the first :attr:`general_chat_count` general chats.
+        :return: The oracle conversation of every episode, then the first
+            :attr:`general_chat_count` general chats.
         :raises TooFewGeneralChats: If there are fewer general chats.
         """
         if len(self.general_chats) < self.general_chat_count:
@@ -296,9 +275,7 @@ class TrainingChatMix:
             *(
                 self.formatter.conversation_messages(
                     conversation=OracleTrajectoryBuilder(
-                        world_graph=episode.world_graph,
-                        query_signature=self.query_signature,
-                        response_format=self.response_format,
+                        world_graph=episode.world_graph
                     ).build_conversation(drawn_instruction=episode.drawn_instruction)
                 )
                 for episode in self.episodes
@@ -315,7 +292,7 @@ class TrainingChatMix:
 @dataclass(frozen=True, kw_only=True)
 class TrainingChatCommandLine(CommandLineSettings):
     """
-    Write the chats of a fine-tuning run in one variant of the world query tool.
+    Write the chats of a fine-tuning run.
     """
 
     dataset_directory: Path
@@ -348,16 +325,6 @@ class TrainingChatCommandLine(CommandLineSettings):
     The share of general chats among all chats.
     """
 
-    query_signature: QuerySignature = QuerySignature.FILTERS
-    """
-    The arguments the world query tool takes in the conversations.
-    """
-
-    response_format: WorldResponseFormat = WorldResponseFormat.COMPACT_ROOM_LINES
-    """
-    How the answers of the world query tool look in the conversations.
-    """
-
     @classmethod
     def run(cls) -> None:
         """
@@ -379,8 +346,6 @@ class TrainingChatCommandLine(CommandLineSettings):
             episodes=episodes[: settings.episode_count],
             general_chats=GeneralChat.read_json_lines(path=settings.general_chat_path),
             general_chat_share=settings.general_chat_share,
-            query_signature=settings.query_signature,
-            response_format=settings.response_format,
         ).render_chats()
         TrainingChat.write_json_lines(path=settings.output_path, records=chats)
         logging.getLogger(__name__).info(
@@ -391,8 +356,7 @@ class TrainingChatCommandLine(CommandLineSettings):
 @dataclass(frozen=True, kw_only=True)
 class PlanTurnTaskCommandLine(CommandLineSettings):
     """
-    Write the plan turns of reinforcement learning in one variant of the world query
-    tool.
+    Write the plan turns of reinforcement learning.
     """
 
     dataset_directory: Path
@@ -415,16 +379,6 @@ class PlanTurnTaskCommandLine(CommandLineSettings):
     How many episodes to use.
     """
 
-    query_signature: QuerySignature = QuerySignature.FILTERS
-    """
-    The arguments the world query tool takes in the conversations.
-    """
-
-    response_format: WorldResponseFormat = WorldResponseFormat.COMPACT_ROOM_LINES
-    """
-    How the answers of the world query tool look in the conversations.
-    """
-
     @classmethod
     def run(cls) -> None:
         """
@@ -445,11 +399,7 @@ class PlanTurnTaskCommandLine(CommandLineSettings):
                 needed_count=last_episode, available_count=len(episodes)
             )
         tasks = [
-            PlanTurnTask.from_episode(
-                episode=episode,
-                query_signature=settings.query_signature,
-                response_format=settings.response_format,
-            )
+            PlanTurnTask.from_episode(episode=episode)
             for episode in episodes[settings.first_episode : last_episode]
         ]
         PlanTurnTask.write_json_lines(path=settings.output_path, records=tasks)
