@@ -259,3 +259,25 @@ class WorldGraph:
         The objects at places, by their identifiers.
         """
         return {item.identifier: item for item in self.objects}
+
+
+@dataclass(frozen=True, kw_only=True)
+class WorldSnapshot:
+    """
+    The world at the moment an instruction is given, as far as a planner may know it.
+    """
+
+    world_graph: WorldGraph
+    """
+    The world as the map shows it, with the objects the robot holds.
+    """
+
+    robot_location: str
+    """
+    The room or place the robot stands at.
+    """
+
+    open_containers: frozenset[str] = frozenset()
+    """
+    The identifiers of the places that stand open.
+    """

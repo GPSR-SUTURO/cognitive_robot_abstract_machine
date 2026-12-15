@@ -5,6 +5,7 @@ Reading CRAM worlds into world graphs.
 from __future__ import annotations
 
 import pytest
+from cramspeech.inference.exceptions import NotExactlyOneRobot
 from cramspeech.inference.world_reader import (
     HouseholdItemType,
     WorldGraphReader,
@@ -16,8 +17,9 @@ from cramspeech.planning_core.world import (
     RoomKind,
     RoomNode,
 )
-from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix
+from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix, Vector3
 from semantic_digital_twin.datastructures.prefixed_name import PrefixedName
+from semantic_digital_twin.robots.minimal_robot import MinimalRobot
 from semantic_digital_twin.robots.robot_parts import EndEffector
 from semantic_digital_twin.semantic_annotations.mixins import HasRootBody
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
@@ -40,7 +42,13 @@ from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     Sink,
     Table,
 )
+from semantic_digital_twin.specifications.connections import (
+    PrismaticConnectionSpecification,
+)
 from semantic_digital_twin.world import World
+from semantic_digital_twin.world_description.degree_of_freedom import (
+    DegreeOfFreedomLimits,
+)
 from semantic_digital_twin.world_description.geometry import Scale
 from typing_extensions import TypeVar
 
@@ -363,6 +371,86 @@ def test_world_without_rooms_is_one_apartment() -> None:
 
     assert graph.rooms == (RoomNode(identifier="apartment_1", kind=RoomKind.APARTMENT),)
     assert [item.place_identifier for item in graph.objects] == ["floor_1"]
+
+
+# %% the robot and what stands open
+def add_robot(*, world: World, x: float) -> None:
+    """
+    :param world: The world to add to.
+    :param x: Where the new robot stands on the x-axis, in meters.
+    """
+    body = add_box(
+        world=world, item_class=Cup, name="base", center=(x, 1, 0.1), size=(0.1,) * 3
+    ).root
+    MinimalRobot.from_branch_in_world(branch_root=body)
+
+
+@pytest.mark.parametrize(
+    ("x", "room_identifier"), [(-2.0, "kitchen_1"), (2.0, "living_room_1")]
+)
+def test_snapshot_says_in_which_room_the_robot_stands(
+    x: float, room_identifier: str
+) -> None:
+    """
+    The robot is in the room whose floor is closest to its root.
+    """
+    world = create_furnished_world()
+    add_robot(world=world, x=x)
+
+    snapshot = WorldGraphReader(world=world).read_snapshot(world_identifier="furnished")
+
+    assert snapshot.robot_location == room_identifier
+
+
+@pytest.mark.parametrize(
+    ("limits", "position", "open_containers"),
+    [
+        ((0.0, 0.4), 0.0, frozenset()),
+        ((0.0, 0.4), 0.2, frozenset()),
+        ((0.0, 0.4), 0.4, frozenset({"cabinet_1"})),
+        ((-0.4, 0.0), 0.0, frozenset()),
+        ((-0.4, 0.0), -0.4, frozenset({"cabinet_1"})),
+    ],
+)
+def test_furniture_is_open_only_once_its_drawer_is_almost_fully_out(
+    limits: tuple[float, float], position: float, open_containers: frozenset[str]
+) -> None:
+    """
+    A half open drawer still counts as closed, and so does one at position zero,
+    whichever way its joint opens.
+    """
+    world = create_furnished_world()
+    add_robot(world=world, x=-2.0)
+    [drawer] = world.get_semantic_annotations_by_type(Drawer)
+    lower_position, upper_position = limits
+    joint = drawer.mount_on_movable_joint(
+        PrismaticConnectionSpecification(
+            axis=Vector3.X(),
+            dof_limits=DegreeOfFreedomLimits.from_position_range_and_speed(
+                lower_position=lower_position,
+                upper_position=upper_position,
+                maximum_speed=1.0,
+            ),
+        )
+    )
+    joint.position = position
+
+    snapshot = WorldGraphReader(world=world).read_snapshot(world_identifier="furnished")
+
+    assert snapshot.open_containers == open_containers
+
+
+@pytest.mark.parametrize("robot_count", [0, 2])
+def test_snapshot_needs_exactly_one_robot(robot_count: int) -> None:
+    """
+    Without a robot, or with several, nothing says whose location the plan starts at.
+    """
+    world = create_furnished_world()
+    for x in range(robot_count):
+        add_robot(world=world, x=float(x))
+
+    with pytest.raises(NotExactlyOneRobot):
+        WorldGraphReader(world=world).read_snapshot(world_identifier="furnished")
 
 
 # %% held objects

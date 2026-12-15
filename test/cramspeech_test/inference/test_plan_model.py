@@ -32,6 +32,7 @@ from cramspeech.planning_core.world import (
     RoomKind,
     RoomNode,
     WorldGraph,
+    WorldSnapshot,
 )
 
 from ..dataset.language_model_stand_ins import LanguageModelWritingTurns
@@ -80,7 +81,8 @@ def test_model_queries_the_world_and_then_plans(kitchen: WorldGraph) -> None:
     plan_model.language_model = language_model
 
     conversation = plan_model.plan_instruction(
-        instruction="Take the apple.", world_graph=kitchen, robot_location="kitchen_1"
+        instruction="Take the apple.",
+        snapshot=WorldSnapshot(world_graph=kitchen, robot_location="kitchen_1"),
     )
 
     exchange = QueryExchange(
@@ -120,8 +122,7 @@ def test_bad_query_gets_the_error_answer_and_the_model_plans_on(
 
     conversation = plan_model.plan_instruction(
         instruction="Go to the kitchen.",
-        world_graph=kitchen,
-        robot_location="kitchen_1",
+        snapshot=WorldSnapshot(world_graph=kitchen, robot_location="kitchen_1"),
     )
 
     assert conversation.exchanges == (
@@ -168,7 +169,8 @@ def test_turns_are_sampled_at_the_planning_temperature(kitchen: WorldGraph) -> N
     plan_model.language_model = language_model
 
     plan_model.plan_instruction(
-        instruction="Go to the apple.", world_graph=kitchen, robot_location="kitchen_1"
+        instruction="Go to the apple.",
+        snapshot=WorldSnapshot(world_graph=kitchen, robot_location="kitchen_1"),
     )
     plan_model.answer_question(question="What is the capital of France?")
 
@@ -186,8 +188,7 @@ def test_cut_off_turn_is_returned_as_an_error(kitchen: WorldGraph) -> None:
 
     conversation = plan_model.plan_instruction(
         instruction="Go to the table.",
-        world_graph=kitchen,
-        robot_location="kitchen_1",
+        snapshot=WorldSnapshot(world_graph=kitchen, robot_location="kitchen_1"),
     )
 
     assert isinstance(conversation, MalformedPlanStatement)

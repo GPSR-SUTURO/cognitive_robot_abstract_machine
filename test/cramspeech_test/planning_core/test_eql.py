@@ -4,9 +4,11 @@ Asking a world graph what is where with queries of the entity query language.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from cramspeech.planning_core.eql import EqlQuery, WorldQueryEngine
-from cramspeech.planning_core.world import WorldGraph
+from cramspeech.planning_core.world import HouseholdItemNode, WorldGraph
 
 
 # %% answers
@@ -116,6 +118,33 @@ def test_open_container_shows_what_is_inside(world_graph: WorldGraph) -> None:
 
     assert closed.text == "kitchen_1: fridge_1 [closed] (bowl_1)"
     assert opened.text == "kitchen_1: fridge_1 [open] (bowl_1, tomato_1)"
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_text"),
+    [
+        (
+            EqlQuery.from_object_word(word="apple"),
+            "kitchen_1: side_table_1 (apple_1)\nholding: cup_1",
+        ),
+        (EqlQuery.from_object_word(word="cup"), "No matches.\nholding: cup_1"),
+        (EqlQuery.from_room_word(word="bedroom"), "bedroom_1: desk_1"),
+    ],
+)
+def test_only_an_answer_about_objects_says_what_the_robot_holds(
+    world_graph: WorldGraph, query: EqlQuery, expected_text: str
+) -> None:
+    """
+    The held cup is at no place, so it never is a match, but every answer about objects
+    names it, also one without a match.
+    """
+    cup = HouseholdItemNode(identifier="cup_1", label="cup")
+    engine = WorldQueryEngine(world_graph=replace(world_graph, held_objects=(cup,)))
+
+    result = engine.execute_query(query=query)
+
+    assert result.text == expected_text
+    assert ("cup_1" in engine.revealed_object_identifiers) == ("cup_1" in expected_text)
 
 
 # %% what an answer reveals

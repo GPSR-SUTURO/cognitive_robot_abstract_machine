@@ -7,7 +7,7 @@ This module needs the semantic digital twin.
 from __future__ import annotations
 
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from hashlib import sha256
@@ -16,7 +16,7 @@ import numpy as np
 from krrood.code_generation.naming import to_snake_case
 from krrood_spatial_math.spatial_types import Point3
 from semantic_digital_twin.reasoning.predicates import SupportedBy
-from semantic_digital_twin.robots.robot_parts import EndEffector
+from semantic_digital_twin.robots.robot_parts import AbstractRobot, EndEffector
 from semantic_digital_twin.semantic_annotations import semantic_annotations
 from semantic_digital_twin.semantic_annotations.mixins import (
     HasCounterTop,
@@ -48,6 +48,7 @@ from semantic_digital_twin.world_description.world_entity import (
 from typing_extensions import Self
 
 from cramspeech.inference.exceptions import (
+    NotExactlyOneRobot,
     UnknownRoomKind,
 )
 from cramspeech.planning_core.world import (
@@ -58,6 +59,7 @@ from cramspeech.planning_core.world import (
     RoomKind,
     RoomNode,
     WorldGraph,
+    WorldSnapshot,
 )
 
 
@@ -258,6 +260,24 @@ class WorldGraphBuilder:
             )
         )
 
+    def compute_digest(self) -> str:
+        """
+        :return: The SHA-256 digest of everything added so far, which does not depend on
+            the identifiers that CRAM gives the entities of each new world.
+        """
+        content = [
+            [
+                (place.identifier, place.room_identifier, sorted(place.capabilities))
+                for place in self.places
+            ],
+            [
+                (item.identifier, item.place_identifier, item.is_enclosed)
+                for item in self.objects
+            ],
+            [item.identifier for item in self.held_objects],
+        ]
+        return sha256(json.dumps(content).encode()).hexdigest()
+
     def build(self, *, world_identifier: str, source_digest: str) -> WorldGraph:
         """
         :param world_identifier: The name of the world.
@@ -275,6 +295,38 @@ class WorldGraphBuilder:
 
 
 # %% CRAM worlds
+@dataclass(frozen=True, kw_only=True)
+class ReadWorld:
+    """
+    What was read from a CRAM world, with the places its rooms and furniture became.
+    """
+
+    builder: WorldGraphBuilder
+    """
+    The rooms, places and objects of the world.
+    """
+
+    floors: dict[Room | None, PlaceNode]
+    """
+    The floor of each room, or of no room if the world has none.
+    """
+
+    furniture_places: dict[HasRootBody, PlaceNode]
+    """
+    The place of each piece of furniture.
+    """
+
+    def to_world_graph(self, *, world_identifier: str) -> WorldGraph:
+        """
+        :param world_identifier: The name of the world.
+        :return: The graph of everything that was read.
+        """
+        return self.builder.build(
+            world_identifier=world_identifier,
+            source_digest=self.builder.compute_digest(),
+        )
+
+
 @dataclass(kw_only=True)
 class WorldGraphReader:
     """
@@ -288,6 +340,12 @@ class WorldGraphReader:
     world: World
     """
     The world to read.
+    """
+
+    minimum_opening_ratio: float = 0.9
+    """
+    How far a door or drawer has to stand open for its furniture to count as open, from
+    0 for closed to 1 for fully open.
     """
 
     @cached_property
@@ -321,6 +379,20 @@ class WorldGraphReader:
             and isinstance(annotation, HasRootBody)
             and annotation not in self.parts
         }
+
+    @cached_property
+    def furniture_closures(self) -> dict[HasRootBody, list[Door | Drawer]]:
+        """
+        The doors and drawers of each piece of furniture that has any.
+        """
+        closures: defaultdict[HasRootBody, list[Door | Drawer]] = defaultdict(list)
+        for annotation in self.world.semantic_annotations:
+            if not isinstance(annotation, (Door, Drawer)):
+                continue
+            furniture = self.find_furniture_above(entity=annotation.root)
+            if furniture is not None:
+                closures[furniture].append(annotation)
+        return dict(closures)
 
     @cached_property
     def objects(self) -> list[IsGraspable]:
@@ -426,6 +498,50 @@ class WorldGraphReader:
         :return: The graph of the world in its current state.
         :raises UnknownRoomKind: If the world has a room of no known kind.
         """
+        return self.read_world().to_world_graph(world_identifier=world_identifier)
+
+    def read_snapshot(self, *, world_identifier: str) -> WorldSnapshot:
+        """
+        :param world_identifier: The name of the world.
+        :return: The graph of the world in its current state, with the room the robot is
+            in and the furniture that stands open.
+        :raises UnknownRoomKind: If the world has a room of no known kind.
+        :raises NotExactlyOneRobot: If the world has no robot or several.
+        """
+        robots = self.world.get_semantic_annotations_by_type(AbstractRobot)
+        if len(robots) != 1:
+            raise NotExactlyOneRobot(robot_count=len(robots))
+        read_world = self.read_world()
+        return WorldSnapshot(
+            world_graph=read_world.to_world_graph(world_identifier=world_identifier),
+            robot_location=read_world.floors[
+                self.find_room(item=robots[0])
+            ].room_identifier,
+            open_containers=frozenset(
+                read_world.furniture_places[furniture].identifier
+                for furniture, closures in self.furniture_closures.items()
+                if any(self.is_open(closure=closure) for closure in closures)
+            ),
+        )
+
+    def is_open(self, *, closure: Door | Drawer) -> bool:
+        """
+        :param closure: A door or a drawer, which is closed where its joint stands at
+            zero, whichever way it opens.
+        :return: Whether it stands almost fully open. One that cannot move does not.
+        """
+        joint = closure.movable_joint
+        if joint is None:
+            return False
+        limits = joint.dof.limits
+        travel = max(abs(limits.lower.position), abs(limits.upper.position))
+        return abs(joint.position) >= self.minimum_opening_ratio * travel
+
+    def read_world(self) -> ReadWorld:
+        """
+        :return: The rooms, places and objects of the world in its current state.
+        :raises UnknownRoomKind: If the world has a room of no known kind.
+        """
         builder = WorldGraphBuilder()
         floors: dict[Room | None, PlaceNode] = {
             room: builder.add_room(
@@ -435,7 +551,7 @@ class WorldGraphReader:
         }
         if not floors:
             floors[None] = builder.add_room(kind=RoomKind.APARTMENT)
-        places: dict[HasRootBody | None, PlaceNode] = {
+        places: dict[HasRootBody, PlaceNode] = {
             furniture: builder.add_place(
                 item_type=self.read_furniture_type(furniture=furniture),
                 room_identifier=floors[self.find_room(item=furniture)].room_identifier,
@@ -457,30 +573,7 @@ class WorldGraphReader:
                 is_enclosed=PlaceCapability.OPENABLE in place.capabilities
                 and furniture in self.find_enclosing_furniture(item=item),
             )
-        return builder.build(
-            world_identifier=world_identifier,
-            source_digest=self.compute_digest(builder=builder),
-        )
-
-    @staticmethod
-    def compute_digest(*, builder: WorldGraphBuilder) -> str:
-        """
-        :param builder: Everything that was read from a world.
-        :return: The SHA-256 digest of it, which does not depend on the identifiers that
-            CRAM gives the entities of each new world.
-        """
-        content = [
-            [
-                (place.identifier, place.room_identifier, sorted(place.capabilities))
-                for place in builder.places
-            ],
-            [
-                (item.identifier, item.place_identifier, item.is_enclosed)
-                for item in builder.objects
-            ],
-            [item.identifier for item in builder.held_objects],
-        ]
-        return sha256(json.dumps(content).encode()).hexdigest()
+        return ReadWorld(builder=builder, floors=floors, furniture_places=places)
 
     def read_furniture_type(self, *, furniture: HasRootBody) -> HouseholdItemType:
         """
@@ -491,11 +584,7 @@ class WorldGraphReader:
         item_type = HouseholdItemType.from_annotation_class(
             annotation_class=type(furniture)
         )
-        if any(
-            isinstance(annotation, (Door, Drawer))
-            and self.find_furniture_above(entity=annotation.root) is furniture
-            for annotation in self.world.semantic_annotations
-        ):
+        if furniture in self.furniture_closures:
             return item_type
         return replace(
             item_type,
@@ -504,7 +593,7 @@ class WorldGraphReader:
 
     def find_room(self, *, item: HasRootBody) -> Room | None:
         """
-        :param item: A piece of furniture or an object.
+        :param item: A piece of furniture, an object or a robot.
         :return: The room whose floor is closest to the item, or nothing if the world has
             no rooms.
         """
@@ -516,7 +605,7 @@ class WorldGraphReader:
 
     def compute_floor_distance(self, *, item: HasRootBody, room: Room) -> float:
         """
-        :param item: A piece of furniture or an object.
+        :param item: A piece of furniture, an object or a robot.
         :param room: A room of the world.
         :return: The distance from the origin of the item to the bounding box of the
             floor, in meters.
