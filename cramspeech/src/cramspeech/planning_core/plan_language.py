@@ -1,5 +1,5 @@
 """
-The plan language of the dataset: one Python call per line, with double-quoted keyword
+The plan language: one Python call per line, with double-quoted keyword
 arguments, and a blank line between the commands of one instruction.
 """
 

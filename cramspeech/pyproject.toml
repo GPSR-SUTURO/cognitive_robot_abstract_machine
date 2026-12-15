@@ -55,7 +55,7 @@ workspace = [
 ]
 
 [tool.krrood.core-boundary]
-# What runtime planning needs, which loads without the dataset generator.
+# What runtime planning needs, which loads without a language model or a semantic digital twin.
 core = [
     "cramspeech.planning_core",
 ]
