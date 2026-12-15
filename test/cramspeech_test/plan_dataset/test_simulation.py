@@ -603,6 +603,16 @@ def perturber(world_graph: WorldGraph) -> SituationPerturber:
             ),
             id="held object is at no place",
         ),
+        pytest.param(
+            SituationKind.OCCUPIED_HAND,
+            lambda start, moved: replace(
+                start,
+                held_object_identifier=moved.object_identifier,
+                object_locations=start.object_locations - {moved},
+                believed_object_locations=start.believed_object_locations - {moved},
+            ),
+            id="object in the way is at no place",
+        ),
     ],
 )
 def test_situation_changes_the_state_as_it_means(
@@ -686,6 +696,7 @@ def test_unfulfillable_target_removes_every_object_of_its_type(
         SituationKind.STALE_OBJECT_LOCATION,
         SituationKind.UNMAPPED_OBJECT,
         SituationKind.ROBOT_HOLDING_OBJECT,
+        SituationKind.OCCUPIED_HAND,
         SituationKind.UNFULFILLABLE_TARGET,
     ],
 )

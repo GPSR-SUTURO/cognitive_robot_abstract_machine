@@ -50,8 +50,10 @@ from cramspeech.plan_dataset.commands import (
 from cramspeech.plan_dataset.planner import (
     AStarPlanner,
     CommandGoal,
+    CommandVocabulary,
     CompletedPlan,
     InstructionGoal,
+    ObjectMovedGoal,
     NestedTupleJSONSerializer,
     PlanVerifier,
 )
@@ -70,6 +72,7 @@ from cramspeech.plan_dataset.simulation import (
 from cramspeech.planning_core.plan_language import (
     InstructionPlan,
     PersonName,
+    SayToken,
 )
 from cramspeech.planning_core.world import (
     HouseholdItemNode,
@@ -109,6 +112,17 @@ class BoundCommand:
     up.
     """
 
+    mentions: CommandVocabulary
+    """
+    The words and places the sentence names, also where the goal is to refuse it.
+    """
+
+    stands_alone: bool
+    """
+    Whether the sentence is a whole instruction, which no other command joins and no
+    polite request wraps.
+    """
+
     def compose(self, *, second: BoundCommand) -> BoundCommand | None:
         """
         :param second: The command the operator says after this one.
@@ -133,7 +147,21 @@ class BoundCommand:
                 vocabulary=self.goal.vocabulary.union(other=second.goal.vocabulary),
             ),
             needs_world_query=self.needs_world_query or second.needs_world_query,
+            mentions=self.mentions.union(other=second.mentions),
+            stands_alone=self.stands_alone or second.stands_alone,
         )
+
+    def allow_releasing(self, *, object_identifier: str) -> BoundCommand:
+        """
+        :param object_identifier: The object the robot holds, which the sentence does not
+            name.
+        :return: The command whose plan may name the object, so that it can put it down
+            where it goes anyway.
+        """
+        vocabulary = self.goal.vocabulary.union(
+            other=CommandVocabulary(object_names=frozenset({object_identifier}))
+        )
+        return replace(self, goal=replace(self.goal, vocabulary=vocabulary))
 
 
 @dataclass(kw_only=True)
@@ -166,6 +194,12 @@ class CommandBinder:
     situation: Situation | None = None
     """
     How the map differs from the truth, or none on a clean map.
+    """
+
+    uses_everyday_words: bool = False
+    """
+    Whether the sentences may use the everyday words and topics besides the official
+    ones.
     """
 
     placeholder_numbers: Iterator[int] = field(default_factory=lambda: count(1))
@@ -329,6 +363,8 @@ class CommandBinder:
             sentence=self.render_sentence(templates=templates, draft=draft),
             goal=draft.to_command_goal(),
             needs_world_query=draft.needs_world_query,
+            mentions=draft.vocabulary,
+            stands_alone=any(template.stands_alone for template in templates),
         )
 
     # %% choosing
@@ -342,10 +378,18 @@ class CommandBinder:
     def can_move_objects(self, *, object_identifiers: frozenset[str]) -> bool:
         """
         :param object_identifiers: Objects the robot has to take.
-        :return: Whether its hand is empty, or holds exactly these.
+        :return: Whether its hand is empty, holds exactly these, or may put down what it
+            holds.
         """
         held_identifier = self.state.held_object_identifier
-        return held_identifier is None or object_identifiers == {held_identifier}
+        return (
+            held_identifier is None
+            or object_identifiers == {held_identifier}
+            or (
+                self.situation is not None
+                and self.situation.kind is SituationKind.OCCUPIED_HAND
+            )
+        )
 
     def places_of(self, *, object_identifiers: frozenset[str]) -> frozenset[str]:
         """
@@ -554,7 +598,20 @@ class CommandBinder:
         :param slot: A slot with a word list, such as ``goVerb``.
         :return: One of its words.
         """
-        return self.random_number_generator.choice(self.catalog.words[slot])
+        words = self.catalog.words[slot]
+        if self.uses_everyday_words:
+            words += self.catalog.everyday_words.get(slot, ())
+        return self.random_number_generator.choice(words)
+
+    @cached_property
+    def talk_topics(self) -> dict[str, SayToken]:
+        """
+        What the robot says for each topic of the slot ``{talk}`` that the sentences may
+        name.
+        """
+        if not self.uses_everyday_words:
+            return self.catalog.talk
+        return {**self.catalog.talk, **self.catalog.everyday_talk}
 
     def choose_object_mention(
         self, *, reference: SlotReference, words_slot: ObjectWordsSlot, on_floor: bool
@@ -871,6 +928,12 @@ class UtteranceStyle(StrEnum):
     The sentence as speech recognition writes it, in lower case and without punctuation.
     """
 
+    WHISPER = "whisper"
+    """
+    The sentence as the Whisper speech recognition writes it, which is what the robot
+    really hears: it starts with a capital letter and ends with a full stop.
+    """
+
     @classproperty
     def punctuation_pattern(cls) -> re.Pattern[str]:
         """
@@ -878,18 +941,20 @@ class UtteranceStyle(StrEnum):
         """
         return re.compile(r"[^\w\s]")
 
-    def write(self, *, sentence: str, request_pattern: str) -> str:
+    def write(self, *, sentence: str, request_pattern: str | None) -> str:
         """
-        :param sentence: The commands of an instruction as the official generator
-            writes them.
-        :param request_pattern: How a polite request wraps a command, with the command
-            as ``{command}``.
+        :param sentence: The commands of an instruction.
+        :param request_pattern: How a polite request wraps the commands, with the
+            commands as ``{command}``, or none to leave them unwrapped.
         :return: What the operator says.
         """
-        if self is UtteranceStyle.POLITE:
-            return request_pattern.format(command=sentence)
+        if request_pattern is not None:
+            sentence = request_pattern.format(command=sentence)
         if self is UtteranceStyle.TRANSCRIBED:
             return self.punctuation_pattern.sub("", sentence.casefold())
+        if self is UtteranceStyle.WHISPER:
+            sentence = sentence[0].upper() + sentence[1:]
+            return sentence if sentence.endswith((".", "?")) else f"{sentence}."
         return sentence
 
 
@@ -971,6 +1036,35 @@ class CommandRequirements:
     Whether the command has to name no place, object or person that a planner looks up.
     """
 
+    allows_stand_alone: bool
+    """
+    Whether the command may be one that stands alone, because it is the only command of
+    an instruction that no polite request wraps.
+    """
+
+    required_mentions: frozenset[str] = frozenset()
+    """
+    The identifiers and names of which the command has to mention one, or none if it may
+    mention anything.
+    """
+
+    forbidden_object_names: frozenset[str] = frozenset()
+    """
+    The names by which the command may mention no object.
+    """
+
+    moves_object: bool = False
+    """
+    Whether the command has to make the robot take an object into its hand.
+    """
+
+    def drop_first_command_rules(self) -> CommandRequirements:
+        """
+        :return: The requirements for the commands after the first, which alone has to
+            be about what the situation changed.
+        """
+        return replace(self, required_mentions=frozenset(), moves_object=False)
+
     def accepts(self, *, command: BoundCommand) -> bool:
         """
         :param command: A bound command.
@@ -980,6 +1074,23 @@ class CommandRequirements:
             command.path not in self.used_paths
             and not (self.is_single_stage and len(command.goal.stages) > 1)
             and not (self.is_query_free and command.needs_world_query)
+            and (self.allows_stand_alone or not command.stands_alone)
+            and (
+                not self.required_mentions
+                or not self.required_mentions.isdisjoint(
+                    command.mentions.location_identifiers
+                    | command.mentions.object_names
+                )
+            )
+            and self.forbidden_object_names.isdisjoint(command.mentions.object_names)
+            and (
+                not self.moves_object
+                or any(
+                    isinstance(atom, ObjectMovedGoal)
+                    for stage in command.goal.stages
+                    for atom in stage
+                )
+            )
         )
 
 
@@ -1039,6 +1150,11 @@ class DrawnInstruction(NestedTupleJSONSerializer):
     Whether some command names a place, an object or a person that a planner looks up.
     """
 
+    command_mentions: tuple[CommandVocabulary, ...]
+    """
+    What the sentence names for each command of the goal, also for a refused one.
+    """
+
 
 @dataclass(kw_only=True)
 class InstructionDrawer:
@@ -1059,10 +1175,11 @@ class InstructionDrawer:
 
     query_free_share: float = 0.10
     """
-    The share of instructions that name nothing a planner has to look up.
+    The share of instructions that name nothing a planner has to look up, with one or
+    two commands that merge nothing, on a clean map.
 
-    Such an instruction has one command that merges nothing, since few commands need no
-    query.
+    While it is missed, every other draw is of another kind, since earlier splits may
+    have taken all the few sentences there are.
     """
 
     composed_share: float = 0.15
@@ -1076,10 +1193,21 @@ class InstructionDrawer:
     given up.
     """
 
-    family_shares: dict[CommandFamily, float] | None = None
+    family_shares: dict[CommandFamily, float] = field(
+        default_factory=lambda: {
+            CommandFamily.GPSR: 0.70,
+            CommandFamily.HOUSEHOLD: 0.22,
+            CommandFamily.EGPSR: 0.08,
+        }
+    )
     """
-    The share of all commands each family gets, split evenly over its paths, or none to
-    give every path of every family the same share.
+    The share of all commands each family gets, split evenly over its paths.
+    """
+
+    clean_map_share: float = 0.30
+    """
+    The share of instructions on a clean map, where the other situations split the rest
+    evenly.
     """
 
     @cached_property
@@ -1087,7 +1215,17 @@ class InstructionDrawer:
         """
         How often each situation was drawn.
         """
-        return ChoiceBalance.from_equal_shares(choices=list(SituationKind))
+        other_share = (1 - self.clean_map_share) / (len(SituationKind) - 1)
+        return ChoiceBalance(
+            shares={
+                kind: (
+                    self.clean_map_share
+                    if kind is SituationKind.CLEAN_MAP
+                    else other_share
+                )
+                for kind in SituationKind
+            }
+        )
 
     @cached_property
     def query_free_balance(self) -> ChoiceBalance[bool]:
@@ -1128,14 +1266,6 @@ class InstructionDrawer:
         """
         How often each path of every family was drawn.
         """
-        if self.family_shares is None:
-            return ChoiceBalance.from_equal_shares(
-                choices=[
-                    path
-                    for paths in self.catalog.paths_by_family.values()
-                    for path in paths
-                ]
-            )
         return ChoiceBalance(
             shares={
                 path: share / len(self.catalog.paths_by_family[family])
@@ -1151,22 +1281,25 @@ class InstructionDrawer:
             choices bind no such instruction. It counts for the balances only once
             :meth:`record_kept_instruction` records it.
         """
-        situation = self.draw_situation(world_graph=world_graph)
+        style = self.style_balance.choose_rarest(
+            random_number_generator=self.random_number_generator
+        )
+        is_query_free = self.query_free_balance.choose_rarest(
+            random_number_generator=self.random_number_generator
+        ) and self.random_number_generator.choice((True, False))
+        situation = self.draw_situation(
+            world_graph=world_graph, is_query_free=is_query_free
+        )
         binder = CommandBinder(
             catalog=self.catalog,
             world_graph=world_graph,
             state=situation.state,
             random_number_generator=self.random_number_generator,
             situation=situation,
-        )
-        style = self.style_balance.choose_rarest(
-            random_number_generator=self.random_number_generator
-        )
-        is_query_free = self.query_free_balance.choose_rarest(
-            random_number_generator=self.random_number_generator
+            uses_everyday_words=style is not UtteranceStyle.OFFICIAL,
         )
         compositions = (
-            (False,)
+            (False,) * self.random_number_generator.choice((1, 2))
             if is_query_free
             else self.choose_compositions(
                 command_count=self.command_count_balance.choose_rarest(
@@ -1174,8 +1307,27 @@ class InstructionDrawer:
                 )
             )
         )
+        hand_is_occupied = situation.kind is SituationKind.OCCUPIED_HAND
+        situation_names = self.situation_mentions(
+            world_graph=world_graph, situation=situation
+        )
         command_groups = self.bind_command_groups(
-            binder=binder, compositions=compositions, is_query_free=is_query_free
+            binder=binder,
+            compositions=compositions,
+            requirements=CommandRequirements(
+                used_paths=frozenset(),
+                is_single_stage=False,
+                is_query_free=is_query_free,
+                allows_stand_alone=compositions == (False,)
+                and style is not UtteranceStyle.POLITE,
+                required_mentions=frozenset() if hand_is_occupied else situation_names,
+                forbidden_object_names=(
+                    situation_names | {ObjectWord.OBJECT}
+                    if hand_is_occupied
+                    else frozenset()
+                ),
+                moves_object=hand_is_occupied,
+            ),
         )
         if command_groups is None:
             return None
@@ -1185,6 +1337,10 @@ class InstructionDrawer:
         ]
         if None in commands:
             return None
+        if hand_is_occupied:
+            commands[0] = commands[0].allow_releasing(
+                object_identifier=situation.changed_identifier
+            )
         goal = InstructionGoal(commands=tuple(command.goal for command in commands))
         allowed_identifiers = binder.allowed_identifiers(goals=goal.commands)
         plan = self.find_accepted_plan(
@@ -1197,12 +1353,7 @@ class InstructionDrawer:
             return None
         paths = tuple(command.path for group in command_groups for command in group)
         return DrawnInstruction(
-            sentence=style.write(
-                sentence=", then ".join(command.sentence for command in commands),
-                request_pattern=self.random_number_generator.choice(
-                    self.catalog.polite_requests
-                ),
-            ),
+            sentence=self.write_sentence(commands=commands, style=style),
             goal=goal,
             state=situation.state,
             allowed_identifiers=allowed_identifiers,
@@ -1212,7 +1363,78 @@ class InstructionDrawer:
             command_paths=paths,
             composed_command_count=sum(len(group) == 2 for group in command_groups),
             needs_world_query=any(command.needs_world_query for command in commands),
+            command_mentions=tuple(command.mentions for command in commands),
         )
+
+    def situation_mentions(
+        self, *, world_graph: WorldGraph, situation: Situation
+    ) -> frozenset[str]:
+        """
+        :param world_graph: The world of the instruction.
+        :param situation: How the map differs from the truth.
+        :return: The identifier of what the situation changed and, if it is an object, the
+            names of the object, or nothing on a clean map. The first command has to
+            mention one of them, unless the object is only in the way of it.
+        """
+        if situation.changed_identifier is None:
+            return frozenset()
+        item = world_graph.objects_by_identifier.get(situation.changed_identifier)
+        names = frozenset() if item is None else item.names - {ObjectWord.OBJECT}
+        return names | {situation.changed_identifier}
+
+    def write_sentence(
+        self, *, commands: list[BoundCommand], style: UtteranceStyle
+    ) -> str:
+        """
+        :param commands: The commands of an instruction, as the official generator
+            writes them.
+        :param style: How the operator says the instruction.
+        :return: What the operator says: the commands joined, in a polite request unless
+            the style is official or a command stands alone, and with a filler if the
+            style is transcribed.
+        """
+        is_wrapped = style is UtteranceStyle.POLITE or (
+            style is not UtteranceStyle.OFFICIAL
+            and self.random_number_generator.choice((True, False))
+        )
+        request_pattern = (
+            self.random_number_generator.choice(self.catalog.polite_requests)
+            if is_wrapped and not any(command.stands_alone for command in commands)
+            else None
+        )
+        connectors = (
+            (self.catalog.official_connector,)
+            if style is UtteranceStyle.OFFICIAL
+            else (
+                *self.catalog.connectors,
+                *(() if request_pattern else self.catalog.sentence_connectors),
+            )
+        )
+        sentence = commands[0].sentence
+        for command in commands[1:]:
+            connector = self.random_number_generator.choice(connectors)
+            sentence = f"{sentence}{connector}{command.sentence}"
+        sentence = style.write(sentence=sentence, request_pattern=request_pattern)
+        if style is UtteranceStyle.TRANSCRIBED:
+            return self.add_filler(sentence=sentence)
+        return sentence
+
+    def add_filler(self, *, sentence: str) -> str:
+        """
+        :param sentence: A transcribed sentence.
+        :return: The sentence, or the sentence with one filler of speech at its start or,
+            for a hesitation, before a *the*.
+        """
+        filler = self.random_number_generator.choice(
+            (None, *self.catalog.hesitations, *self.catalog.openers)
+        )
+        if filler is None:
+            return sentence
+        positions = [0]
+        if filler in self.catalog.hesitations:
+            positions += [match.start() for match in re.finditer(r"\bthe\b", sentence)]
+        position = self.random_number_generator.choice(positions)
+        return f"{sentence[:position]}{filler} {sentence[position:]}"
 
     def record_kept_instruction(self, *, drawn_instruction: DrawnInstruction) -> None:
         """
@@ -1268,11 +1490,15 @@ class InstructionDrawer:
             return plan
         return None
 
-    def draw_situation(self, *, world_graph: WorldGraph) -> Situation:
+    def draw_situation(
+        self, *, world_graph: WorldGraph, is_query_free: bool
+    ) -> Situation:
         """
         :param world_graph: The world of the instruction.
+        :param is_query_free: Whether the instruction names nothing a planner looks up.
         :return: The first moment of an episode, with the robot, the operator and the
-            guests somewhere, in the rarest situation that the world allows.
+            guests somewhere, on a clean map if the instruction is query-free, else in
+            the rarest situation that the world allows.
         """
         locations = [
             *(room.identifier for room in world_graph.rooms),
@@ -1297,8 +1523,12 @@ class InstructionDrawer:
                 kind=kind,
                 random_number_generator=self.random_number_generator,
             )
-            for kind in self.situation_balance.rank_choices(
-                random_number_generator=self.random_number_generator
+            for kind in (
+                [SituationKind.CLEAN_MAP]
+                if is_query_free
+                else self.situation_balance.rank_choices(
+                    random_number_generator=self.random_number_generator
+                )
             )
         )
         return next(situation for situation in situations if situation is not None)
@@ -1327,12 +1557,13 @@ class InstructionDrawer:
         *,
         binder: CommandBinder,
         compositions: tuple[bool, ...],
-        is_query_free: bool,
+        requirements: CommandRequirements,
     ) -> tuple[tuple[BoundCommand, ...], ...] | None:
         """
         :param binder: Binds the commands of the instruction.
         :param compositions: Whether each command merges two commands.
-        :param is_query_free: Whether the commands may name nothing a planner looks up.
+        :param requirements: What the commands are like, of which the later commands
+            meet only :meth:`CommandRequirements.drop_first_command_rules`.
         :return: For each command the one or two commands it is made of, or none if some
             command has no path that binds.
         """
@@ -1341,10 +1572,12 @@ class InstructionDrawer:
             group = self.bind_command_group(
                 binder=binder,
                 is_composed=is_composed,
-                used_paths=frozenset(
-                    command.path for earlier in groups for command in earlier
+                requirements=replace(
+                    requirements.drop_first_command_rules() if groups else requirements,
+                    used_paths=frozenset(
+                        command.path for earlier in groups for command in earlier
+                    ),
                 ),
-                is_query_free=is_query_free,
             )
             if group is None:
                 return None
@@ -1356,14 +1589,13 @@ class InstructionDrawer:
         *,
         binder: CommandBinder,
         is_composed: bool,
-        used_paths: frozenset[tuple[str, ...]],
-        is_query_free: bool,
+        requirements: CommandRequirements,
     ) -> tuple[BoundCommand, ...] | None:
         """
         :param binder: Binds the commands of the instruction.
         :param is_composed: Whether the command merges two commands.
-        :param used_paths: The paths the instruction has used.
-        :param is_query_free: Whether the command may name nothing a planner looks up.
+        :param requirements: What the commands are like, whose used paths are those of the
+            earlier commands.
         :return: The command, or the two single-stage commands that are composed into
             one, or none if some path is missing that binds.
         """
@@ -1371,10 +1603,11 @@ class InstructionDrawer:
         while len(group) < (2 if is_composed else 1):
             command = self.bind_next_command(
                 binder=binder,
-                requirements=CommandRequirements(
-                    used_paths=used_paths | {earlier.path for earlier in group},
+                requirements=replace(
+                    requirements.drop_first_command_rules() if group else requirements,
+                    used_paths=requirements.used_paths
+                    | {earlier.path for earlier in group},
                     is_single_stage=is_composed,
-                    is_query_free=is_query_free,
                 ),
             )
             if command is None:

@@ -11,7 +11,6 @@ from cramspeech.plan_dataset.commands import (
 from cramspeech.plan_dataset.dataset import (
     DatasetSplit,
     EpisodeGenerator,
-    OracleTrajectoryBuilder,
     TaskBundle,
 )
 from cramspeech.plan_training.conversation_rollout import ConversationRolloutRunner
@@ -62,9 +61,7 @@ def test_rollout_of_the_oracle_turns_is_the_oracle_conversation(
     A model that writes the turns of the oracle plays the oracle conversation, gets the
     reward the scorer gives that conversation, and only its turns are its own.
     """
-    conversation = OracleTrajectoryBuilder(
-        world_graph=episode.world_graph
-    ).build_conversation(drawn_instruction=episode.drawn_instruction)
+    conversation = episode.conversation
     turns = [exchange.turn.render_text() for exchange in conversation.exchanges]
     turns.append(conversation.plan_turn.render_text())
     tokenizer = CharacterTokenizer()
@@ -100,12 +97,7 @@ def test_query_after_the_last_allowed_query_turn_ends_the_conversation(
     """
     A model that keeps asking after its last allowed turn of queries writes no plan.
     """
-    query_turn = (
-        OracleTrajectoryBuilder(world_graph=episode.world_graph)
-        .build_conversation(drawn_instruction=episode.drawn_instruction)
-        .exchanges[0]
-        .turn.render_text()
-    )
+    query_turn = episode.conversation.exchanges[0].turn.render_text()
     runner = ConversationRolloutRunner(
         tokenizer=CharacterTokenizer(), maximum_query_turn_count=1
     )

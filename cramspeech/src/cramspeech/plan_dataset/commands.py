@@ -85,9 +85,19 @@ class CommandResourceKey(StrEnum):
     The word lists, by slot.
     """
 
+    EVERYDAY_WORDS = "everyday_words"
+    """
+    Further words of some slots, which every style but the official one adds.
+    """
+
     TALK = "talk"
     """
     What the robot says for each topic.
+    """
+
+    EVERYDAY_TALK = "everyday_talk"
+    """
+    Further topics, which every style but the official one adds.
     """
 
     PERSON_INFORMATION = "person_information"
@@ -123,6 +133,36 @@ class CommandResourceKey(StrEnum):
     POLITE_REQUESTS = "polite_requests"
     """
     The patterns that turn a command into a polite request.
+    """
+
+    OFFICIAL_CONNECTOR = "official_connector"
+    """
+    What joins two commands in the official style.
+    """
+
+    CONNECTORS = "connectors"
+    """
+    What may join two commands inside one sentence.
+    """
+
+    SENTENCE_CONNECTORS = "sentence_connectors"
+    """
+    What may join two commands by ending the sentence of the first.
+    """
+
+    HESITATIONS = "hesitations"
+    """
+    The fillers a speaker says before a word of the sentence.
+    """
+
+    OPENERS = "openers"
+    """
+    The fillers a speaker says before the sentence.
+    """
+
+    STANDS_ALONE = "stands_alone"
+    """
+    Whether a template is a whole instruction that no other command joins.
     """
 
     TEXT = "text"
@@ -1191,9 +1231,9 @@ class TellMeaning(Meaning):
             return frozenset({SayToken.GREETING})
         if self.text is SpokenWords.RESULT:
             return draft.result_texts | {SayToken.RESULT}
-        topic = binder.random_number_generator.choice(list(binder.catalog.talk))
+        topic = binder.random_number_generator.choice(list(binder.talk_topics))
         draft.slot_values[MeaningSlot.TALK] = topic
-        return frozenset({binder.catalog.talk[topic]})
+        return frozenset({binder.talk_topics[topic]})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1554,6 +1594,12 @@ class CommandTemplate:
     What the part asks for, in order.
     """
 
+    stands_alone: bool = False
+    """
+    Whether the text is a whole instruction, which no other command joins and no polite
+    request wraps.
+    """
+
     @classproperty
     def slot_pattern(cls) -> re.Pattern[str]:
         """
@@ -1594,6 +1640,7 @@ class CommandTemplate:
                 Meaning.from_json(data=meaning)
                 for meaning in data[CommandResourceKey.MEANINGS]
             ),
+            stands_alone=data.get(CommandResourceKey.STANDS_ALONE, False),
         )
 
 
@@ -1608,9 +1655,21 @@ class CommandCatalog:
     The words of each slot that any of them fills, such as the verbs of ``goVerb``.
     """
 
+    everyday_words: dict[str, tuple[str, ...]]
+    """
+    Further words of some slots, which every style but the official one adds to
+    :attr:`words`.
+    """
+
     talk: dict[str, SayToken]
     """
     What the robot says for each topic of the slot ``{talk}``.
+    """
+
+    everyday_talk: dict[str, SayToken]
+    """
+    Further topics of the slot ``{talk}``, which every style but the official one adds
+    to :attr:`talk`.
     """
 
     person_information: tuple[PersonFeature, ...]
@@ -1649,6 +1708,32 @@ class CommandCatalog:
     ``{command}``.
     """
 
+    official_connector: str
+    """
+    What joins two commands in the official style.
+    """
+
+    connectors: tuple[str, ...]
+    """
+    What may join two commands inside one sentence in the other styles.
+    """
+
+    sentence_connectors: tuple[str, ...]
+    """
+    What may join two commands in the other styles by ending the sentence of the first,
+    where no polite request wraps them.
+    """
+
+    hesitations: tuple[str, ...]
+    """
+    The fillers of speech that may come before a word of a transcribed sentence.
+    """
+
+    openers: tuple[str, ...]
+    """
+    The fillers of speech that may start a transcribed sentence.
+    """
+
     @classmethod
     def from_json(cls, *, data: dict[str, Any]) -> CommandCatalog:
         """
@@ -1664,9 +1749,17 @@ class CommandCatalog:
                 slot: tuple(words)
                 for slot, words in data[CommandResourceKey.WORDS].items()
             },
+            everyday_words={
+                slot: tuple(words)
+                for slot, words in data[CommandResourceKey.EVERYDAY_WORDS].items()
+            },
             talk={
                 topic: SayToken(token)
                 for topic, token in data[CommandResourceKey.TALK].items()
+            },
+            everyday_talk={
+                topic: SayToken(token)
+                for topic, token in data[CommandResourceKey.EVERYDAY_TALK].items()
             },
             person_information=tuple(
                 PersonFeature(feature)
@@ -1681,6 +1774,11 @@ class CommandCatalog:
             egpsr_templates=read_templates(CommandResourceKey.EGPSR_TEMPLATES),
             household_templates=read_templates(CommandResourceKey.HOUSEHOLD_TEMPLATES),
             polite_requests=tuple(data[CommandResourceKey.POLITE_REQUESTS]),
+            official_connector=data[CommandResourceKey.OFFICIAL_CONNECTOR],
+            connectors=tuple(data[CommandResourceKey.CONNECTORS]),
+            sentence_connectors=tuple(data[CommandResourceKey.SENTENCE_CONNECTORS]),
+            hesitations=tuple(data[CommandResourceKey.HESITATIONS]),
+            openers=tuple(data[CommandResourceKey.OPENERS]),
         )
 
     @classmethod

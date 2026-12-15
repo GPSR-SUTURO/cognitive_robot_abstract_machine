@@ -931,6 +931,37 @@ class CommandSearch:
             if isinstance(atom, PersonEscortedGoal)
         )
 
+    def find_objects_to_move(
+        self, *, goal_type: type[ObjectMovedGoal]
+    ) -> frozenset[str]:
+        """
+        :param goal_type: Whether to give the objects to someone or to put them
+            somewhere.
+        :return: The objects the command asks to do that with.
+        """
+        return frozenset(
+            identifier
+            for atom in self.goal_atoms
+            if isinstance(atom, goal_type)
+            for identifier in atom.object_identifiers
+        )
+
+    @cached_property
+    def objects_to_give(self) -> frozenset[str]:
+        """
+        The objects the command asks to give to someone, the only ones a plan gives.
+        """
+        return self.find_objects_to_move(goal_type=ObjectDeliveredGoal)
+
+    @cached_property
+    def objects_to_place(self) -> frozenset[str]:
+        """
+        The objects the command asks to put somewhere. Any other object is only in the
+        way, and goes on an open surface that the robot did not reach by going to a
+        person, since the map does not tell where people are.
+        """
+        return self.find_objects_to_move(goal_type=ObjectPlacedGoal)
+
     @cached_property
     def answers_questions(self) -> bool:
         """

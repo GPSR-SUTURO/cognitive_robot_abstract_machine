@@ -94,13 +94,22 @@ looks up every location before it names it.
 
 ```bash
 gpsr-export-dataset --archive-directory data/procthor_houses/_archives \
-    --output-directory data/gpsr_planner_dataset --seed 0 --train-episodes 1500
+    --output-directory data/gpsr_planner_dataset --seed 0 --workers 8
 ```
 
-- It writes `train`, `validation`, `test` and `out_of_distribution` (the two CRAM maps), each as
-  `<split>.jsonl`, and the frozen `benchmark.jsonl`: 170 episodes in validation houses of its own
-  and 30 on the CRAM maps. `manifest.json` holds the SHA-256 digest of every file.
-- No house and no instruction is in two splits. The same seed writes the same bytes.
+- It writes `train` (8000 episodes), `validation` (400), `test` (400) and `out_of_distribution`
+  (250, the two CRAM maps), each as `<split>.jsonl`, and the frozen `benchmark.jsonl`: 200
+  episodes in validation houses of its own and 50 on the CRAM maps. `manifest.json` holds, per
+  split, the SHA-256 digest of the file and counts of episodes, distinct sentences, command
+  families, situations, styles, query strategies and queries.
+- A query uses only words the model has read: the instruction, the robot location and the
+  answers so far, or the fixed capabilities of a place. A refusal comes after the planner looked.
+- Each episode has one of four query strategies: one query per turn, all lookups the instruction
+  allows in one turn, queries with every condition the instruction gives, or a first query that
+  finds nothing. The model sees that mistake but does not learn to write it.
+- No house and no instruction is in two splits. The same seed writes the same bytes, whatever
+  `--workers` is: the splits are drawn in shards of 100 episodes, which the workers share.
+- `--preview 5` logs five training conversations and writes nothing.
 - It needs the extra `world`. Reading the files back with `TaskBundle.read_json_lines` does not.
 
 ## Evaluation

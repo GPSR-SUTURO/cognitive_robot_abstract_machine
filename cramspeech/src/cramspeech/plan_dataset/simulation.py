@@ -29,6 +29,7 @@ from cramspeech.planning_core.world import (
     PlaceCapability,
     PlaceNode,
     WorldGraph,
+    WorldSnapshot,
 )
 
 
@@ -788,33 +789,44 @@ class SymbolicState:
             believed_people=tuple(map(moved, self.believed_people)),
         )
 
-    def believed_world_graph(self, *, world_graph: WorldGraph) -> WorldGraph:
+    def to_believed_snapshot(self, *, world_graph: WorldGraph) -> WorldSnapshot:
         """
         :param world_graph: The world as it was mapped.
-        :return: The map with each object at the place the robot believes it is in this
-            moment and without the objects the belief lacks. Everything else, the held
-            objects included, stays as mapped.
+        :return: This moment as the robot knows it, whose map has each object at the
+            place the robot believes it is, without the objects the belief lacks, and the
+            object in the hand as held.
         """
         items = {
             item.identifier: item
             for item in (*world_graph.objects, *world_graph.held_objects)
         }
         believed_places = self.believed_object_places
-        return replace(
-            world_graph,
-            objects=tuple(
-                ObjectNode(
-                    identifier=identifier,
-                    label=items[identifier].label,
-                    category_labels=items[identifier].category_labels,
-                    place_identifier=believed_places[identifier].location_identifier,
-                    is_enclosed=believed_places[identifier].is_enclosed,
-                )
-                for identifier in items
-                if identifier in believed_places
-                and believed_places[identifier].location_identifier
-                in world_graph.places_by_identifier
+        return WorldSnapshot(
+            world_graph=replace(
+                world_graph,
+                objects=tuple(
+                    ObjectNode(
+                        identifier=identifier,
+                        label=items[identifier].label,
+                        category_labels=items[identifier].category_labels,
+                        place_identifier=believed_places[
+                            identifier
+                        ].location_identifier,
+                        is_enclosed=believed_places[identifier].is_enclosed,
+                    )
+                    for identifier in items
+                    if identifier in believed_places
+                    and believed_places[identifier].location_identifier
+                    in world_graph.places_by_identifier
+                ),
+                held_objects=tuple(
+                    item
+                    for identifier, item in items.items()
+                    if identifier == self.held_object_identifier
+                ),
             ),
+            robot_location=self.robot_location,
+            open_containers=self.open_containers,
         )
 
     @classmethod
@@ -959,6 +971,12 @@ class SituationKind(StrEnum):
     The robot holds one object when the episode starts.
     """
 
+    OCCUPIED_HAND = "occupied_hand"
+    """
+    The robot holds one object when the episode starts that the instruction does not
+    mention, and needs its hand for another one.
+    """
+
     UNFULFILLABLE_TARGET = "unfulfillable_target"
     """
     Every object of one type is gone from the world and the map, so that a command for
@@ -1012,6 +1030,7 @@ class SituationPerturber:
             SituationKind.STALE_OBJECT_LOCATION: self.move_object,
             SituationKind.UNMAPPED_OBJECT: self.unmap_object,
             SituationKind.ROBOT_HOLDING_OBJECT: self.hold_object,
+            SituationKind.OCCUPIED_HAND: self.occupy_hand,
             SituationKind.UNFULFILLABLE_TARGET: self.remove_object_type,
         }
 
@@ -1166,6 +1185,19 @@ class SituationPerturber:
                 believed_object_locations=state.believed_object_locations - {location},
             ),
         )
+
+    def occupy_hand(
+        self, *, state: SymbolicState, random_number_generator: Random
+    ) -> Situation | None:
+        """
+        :return: The situation of :meth:`hold_object`, in which the object is in the way.
+        """
+        situation = self.hold_object(
+            state=state, random_number_generator=random_number_generator
+        )
+        if situation is None:
+            return None
+        return replace(situation, kind=SituationKind.OCCUPIED_HAND)
 
     def remove_object_type(
         self, *, state: SymbolicState, random_number_generator: Random

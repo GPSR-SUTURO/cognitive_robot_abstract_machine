@@ -6,10 +6,11 @@ of episodes into splits.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
+from typing_extensions import Iterator
 from cramspeech.plan_dataset.command_binder import (
     DrawnInstruction,
     UtteranceStyle,
@@ -23,21 +24,26 @@ from cramspeech.plan_dataset.dataset import (
     DatasetManifest,
     DatasetSplit,
     EpisodeGenerator,
-    OracleTrajectoryBuilder,
     SplitSource,
     TaskBundle,
+    WorldGraphSource,
 )
 from cramspeech.plan_dataset.exceptions import (
     TooFewWorlds,
 )
 from cramspeech.plan_dataset.planner import (
     CommandGoal,
+    CommandVocabulary,
     InstructionGoal,
     RobotAtGoal,
 )
 from cramspeech.plan_dataset.simulation import (
     SituationKind,
     SymbolicState,
+)
+from cramspeech.plan_dataset.trajectories import (
+    OracleTrajectoryBuilder,
+    QueryStrategy,
 )
 from cramspeech.planning_core.conversation import (
     AssistantTurn,
@@ -304,6 +310,7 @@ def drawn_instruction_of(
         command_paths=(),
         composed_command_count=0,
         needs_world_query=True,
+        command_mentions=(CommandVocabulary(),),
     )
 
 
@@ -384,19 +391,20 @@ def test_oracle_shows_the_map_as_the_robot_believes_it(
     assert "apple" not in answers and "knife" not in answers
 
 
-def test_shown_identifiers_hide_the_objects_no_answer_showed_and_the_held_one(
+def test_shown_identifiers_hide_the_objects_no_answer_showed(
     world_graph: WorldGraph, start_state: SymbolicState
 ) -> None:
     """
     After a query for the knife, a plan may name the operator, the room the robot stands
-    in, the side table and the knife, but no other room, place or object, and not the
-    apple in the hand.
+    in, the side table, the knife and the apple in the hand, but no other room, place or
+    object. A query for the side table says nothing about the hand.
     """
+    apple = start_state.object_places["apple_1"]
     state = replace(
         start_state,
         held_object_identifier="apple_1",
-        object_locations=start_state.object_locations
-        - {start_state.object_places["apple_1"]},
+        object_locations=start_state.object_locations - {apple},
+        believed_object_locations=start_state.believed_object_locations - {apple},
     )
     drawn_instruction = drawn_instruction_of(
         world_graph=world_graph,
@@ -412,14 +420,35 @@ def test_shown_identifiers_hide_the_objects_no_answer_showed_and_the_held_one(
         conversation=OracleTrajectoryBuilder(
             world_graph=world_graph
         ).build_conversation(drawn_instruction=drawn_instruction),
+        query_strategy=QueryStrategy.ONE_BY_ONE,
     )
 
     assert episode.shown_identifiers(
         queries=[EqlQuery.from_object_word(word="knife")]
+    ) == {PersonName.OPERATOR, "kitchen_1", "side_table_1", "knife_1", "apple_1"}
+    assert episode.shown_identifiers(
+        queries=[EqlQuery.from_place_words(place_word="side table")]
     ) == {PersonName.OPERATOR, "kitchen_1", "side_table_1", "knife_1"}
 
 
 # %% export
+@dataclass(kw_only=True)
+class ListedWorldGraphs(WorldGraphSource):
+    """
+    Worlds that are held in a list.
+    """
+
+    world_graphs: tuple[WorldGraph, ...]
+    """
+    The worlds, in order.
+    """
+
+    def read_world_graphs(
+        self, *, start: int = 0, stride: int = 1
+    ) -> Iterator[WorldGraph]:
+        return iter(self.world_graphs[start::stride])
+
+
 def copy_world(*, world_graph: WorldGraph, number: int) -> WorldGraph:
     """
     :param world_graph: A world.
@@ -438,6 +467,7 @@ def export_dataset(
     catalog: CommandCatalog,
     world_graph: WorldGraph,
     output_directory: Path,
+    worker_count: int = 1,
 ) -> DatasetManifest:
     """
     :param catalog: The commands.
@@ -456,14 +486,18 @@ def export_dataset(
     return DatasetExporter(
         output_directory=output_directory,
         generator=EpisodeGenerator(catalog=catalog, seed=0),
+        worker_count=worker_count,
+        episodes_per_shard=3,
     ).export(
         split_sources=[
             SplitSource(
-                split=DatasetSplit.TRAIN, world_graphs=training_worlds, episode_count=6
+                split=DatasetSplit.TRAIN,
+                world_source=ListedWorldGraphs(world_graphs=tuple(training_worlds)),
+                episode_count=6,
             ),
             SplitSource(
                 split=DatasetSplit.VALIDATION,
-                world_graphs=validation_worlds,
+                world_source=ListedWorldGraphs(world_graphs=tuple(validation_worlds)),
                 episode_count=4,
             ),
         ]
@@ -481,15 +515,19 @@ def read_split(*, output_directory: Path, split: DatasetSplit) -> list[TaskBundl
     )
 
 
-def test_same_seed_gives_the_same_bytes(
+def test_worker_count_changes_the_speed_and_never_the_bytes(
     catalog: CommandCatalog, command_world: WorldGraph, tmp_path: Path
 ) -> None:
     """
-    Two exports with the same seed and worlds write the same files.
+    An export with one worker, which uses no process pool, and one with two workers
+    write the same files, manifest included, in shards of three episodes.
     """
-    for name in ("first", "second"):
+    for name, worker_count in (("first", 1), ("second", 2)):
         export_dataset(
-            catalog=catalog, world_graph=command_world, output_directory=tmp_path / name
+            catalog=catalog,
+            world_graph=command_world,
+            output_directory=tmp_path / name,
+            worker_count=worker_count,
         )
 
     for file in (tmp_path / "first").iterdir():
@@ -508,13 +546,16 @@ def test_no_world_and_no_instruction_crosses_a_split(
     )
     splits = {
         split: read_split(output_directory=tmp_path, split=split)
-        for split in manifest.episode_counts
+        for split in manifest.splits
     }
 
     assert {split: len(episodes) for split, episodes in splits.items()} == {
         DatasetSplit.TRAIN: 6,
         DatasetSplit.VALIDATION: 4,
     }
+    assert {
+        split: summary.episode_count for split, summary in manifest.splits.items()
+    } == {split: len(episodes) for split, episodes in splits.items()}
     training, validation = splits[DatasetSplit.TRAIN], splits[DatasetSplit.VALIDATION]
     assert not {episode.world_graph.source_digest for episode in training} & {
         episode.world_graph.source_digest for episode in validation

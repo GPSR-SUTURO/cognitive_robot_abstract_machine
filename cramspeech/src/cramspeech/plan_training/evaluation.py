@@ -112,11 +112,9 @@ class InteractiveEpisodeEvaluator:
         drawn_instruction = episode.drawn_instruction
         conversation = self.planner.plan_instruction(
             instruction=drawn_instruction.sentence,
-            world_graph=drawn_instruction.state.believed_world_graph(
+            snapshot=drawn_instruction.state.to_believed_snapshot(
                 world_graph=episode.world_graph
             ),
-            robot_location=drawn_instruction.state.robot_location,
-            open_containers=drawn_instruction.state.open_containers,
         )
         return self.conversation_scorer.score_conversation(
             episode=episode, conversation=conversation

@@ -21,7 +21,6 @@ from cramspeech.plan_dataset.command_binder import (
 from cramspeech.plan_dataset.dataset import (
     DatasetFileName,
     DatasetSplit,
-    OracleTrajectoryBuilder,
     TaskBundle,
 )
 from cramspeech.plan_dataset.planner import (
@@ -152,9 +151,7 @@ class PlanTurnTask(JsonLineRecord):
         :param episode: The episode whose oracle conversation ends in the plan turn.
         :return: The plan turn of the oracle conversation.
         """
-        conversation = OracleTrajectoryBuilder(
-            world_graph=episode.world_graph
-        ).build_conversation(drawn_instruction=episode.drawn_instruction)
+        conversation = episode.conversation
         return cls(
             prompt=MultiTurnChatFormatter().render_prompt(
                 instruction=conversation.instruction,
@@ -273,11 +270,7 @@ class TrainingChatMix:
             )
         message_lists = [
             *(
-                self.formatter.conversation_messages(
-                    conversation=OracleTrajectoryBuilder(
-                        world_graph=episode.world_graph
-                    ).build_conversation(drawn_instruction=episode.drawn_instruction)
-                )
+                self.formatter.conversation_messages(conversation=episode.conversation)
                 for episode in self.episodes
             ),
             *(chat.messages for chat in self.general_chats[: self.general_chat_count]),

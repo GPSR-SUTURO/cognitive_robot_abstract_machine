@@ -5,6 +5,7 @@ The official GPSR and EGPSR commands, written about a world and turned into goal
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from collections import Counter
 from dataclasses import replace
@@ -16,6 +17,7 @@ from cramspeech.plan_dataset.command_binder import (
     BoundCommand,
     ChoiceBalance,
     CommandBinder,
+    CommandRequirements,
     DrawnInstruction,
     InstructionDrawer,
     UtteranceStyle,
@@ -25,6 +27,7 @@ from cramspeech.plan_dataset.commands import (
     CommandFamily,
 )
 from cramspeech.plan_dataset.planner import (
+    CommandVocabulary,
     AStarPlanner,
     CompletedPlan,
     EntityFoundGoal,
@@ -57,6 +60,7 @@ from cramspeech.planning_core.plan_language import (
     OpenStep,
     PersonName,
     PickUpStep,
+    PlaceStep,
     PlanAction,
     SayStep,
     SayToken,
@@ -892,23 +896,44 @@ def test_drawer_splits_family_shares_over_paths_and_counts_only_kept_instruction
 
 
 # %% styles
-def test_styles_write_the_sentence_as_official_polite_or_transcribed() -> None:
+@pytest.mark.parametrize(
+    ("style", "request_pattern", "written"),
+    [
+        (UtteranceStyle.OFFICIAL, None, "go to the kitchen, then find an apple"),
+        (
+            UtteranceStyle.POLITE,
+            "Could you {command}, please?",
+            "Could you go to the kitchen, then find an apple, please?",
+        ),
+        (UtteranceStyle.TRANSCRIBED, None, "go to the kitchen then find an apple"),
+        (
+            UtteranceStyle.TRANSCRIBED,
+            "Could you {command}, please?",
+            "could you go to the kitchen then find an apple please",
+        ),
+        (UtteranceStyle.WHISPER, None, "Go to the kitchen, then find an apple."),
+        (
+            UtteranceStyle.WHISPER,
+            "Could you {command}, please?",
+            "Could you go to the kitchen, then find an apple, please?",
+        ),
+    ],
+)
+def test_styles_write_the_sentence_as_the_operator_says_it(
+    style: UtteranceStyle, request_pattern: str | None, written: str
+) -> None:
     """
-    The official style leaves the sentence, the polite style wraps it in the request
-    pattern, and the transcribed style has no capitals and no punctuation.
+    The official style leaves the sentence, the polite and every wrapped style put it in
+    the request pattern, the transcribed style has no capitals and no punctuation, and
+    the Whisper style starts with a capital and ends with a full stop.
     """
-    sentence = "Go to the kitchen, then find an apple."
-    pattern = "Could you {command}, please?"
-
-    assert UtteranceStyle.OFFICIAL.write(
-        sentence=sentence, request_pattern=pattern
-    ) == (sentence)
-    assert UtteranceStyle.POLITE.write(sentence=sentence, request_pattern=pattern) == (
-        f"Could you {sentence}, please?"
+    assert (
+        style.write(
+            sentence="go to the kitchen, then find an apple",
+            request_pattern=request_pattern,
+        )
+        == written
     )
-    assert UtteranceStyle.TRANSCRIBED.write(
-        sentence=sentence, request_pattern=pattern
-    ) == ("go to the kitchen then find an apple")
 
 
 # %% drawing
@@ -967,8 +992,13 @@ def test_instruction_without_a_query_names_nothing_but_the_operator(
         random_number_generator=Random(0),
         query_free_share=1.0,
     )
-    drawer.command_count_balance = ChoiceBalance.from_equal_shares(choices=[1, 2])
-    instructions = draw_instructions(drawer=drawer, world_graph=command_world, count=10)
+    instructions = [
+        instruction
+        for instruction in draw_instructions(
+            drawer=drawer, world_graph=command_world, count=20
+        )
+        if not instruction.needs_world_query
+    ]
     world_identifiers = {
         *(room.identifier for room in command_world.rooms),
         *(place.identifier for place in command_world.places),
@@ -977,8 +1007,188 @@ def test_instruction_without_a_query_names_nothing_but_the_operator(
 
     assert instructions
     for instruction in instructions:
-        assert not instruction.needs_world_query
         assert not any(
             identifier in instruction.plan.to_python_text()
             for identifier in world_identifiers
         )
+
+
+def test_rejected_instructions_without_a_query_do_not_stop_the_stream(
+    catalog: CommandCatalog,
+    command_world: WorldGraph,
+) -> None:
+    """
+    Few sentences need no query, so another split may have taken them all.
+
+    The drawer still draws instructions that need one, although none of the former is
+    ever kept.
+    """
+    drawer = InstructionDrawer(catalog=catalog, random_number_generator=Random(0))
+    kept_count = 0
+    for _ in range(60):
+        instruction = drawer.draw(world_graph=command_world)
+        if instruction is not None and instruction.needs_world_query:
+            drawer.record_kept_instruction(drawn_instruction=instruction)
+            kept_count += 1
+
+    assert kept_count > 10
+
+
+def test_instruction_names_the_object_its_situation_changed_and_a_lone_command_stays_alone(
+    catalog: CommandCatalog,
+    command_world: WorldGraph,
+) -> None:
+    """
+    A query-free instruction is on a clean map, a command that stands alone is the only
+    command and never in the polite style, and a situation that changed an object or a
+    container is named by the first command.
+    """
+    drawer = InstructionDrawer(catalog=catalog, random_number_generator=Random(0))
+    instructions = draw_instructions(drawer=drawer, world_graph=command_world, count=30)
+
+    assert {instruction.situation_kind for instruction in instructions} == set(
+        SituationKind
+    )
+    for instruction in instructions:
+        if instruction.situation_kind in (
+            SituationKind.ROBOT_HOLDING_OBJECT,
+            SituationKind.UNFULFILLABLE_TARGET,
+        ):
+            assert instruction.command_mentions[0].object_names
+        if not instruction.needs_world_query:
+            assert instruction.situation_kind is SituationKind.CLEAN_MAP
+        if "their request is" in instruction.sentence:
+            assert len(instruction.command_paths) == 1
+            assert instruction.style is not UtteranceStyle.POLITE
+
+
+def test_robot_puts_down_what_is_in_the_way_before_it_takes_something_else(
+    catalog: CommandCatalog,
+    command_world: WorldGraph,
+) -> None:
+    """
+    With an object in the hand that the instruction does not mention, the plan puts
+    exactly that object on an open surface, so neither into the trash nor into the hand
+    of a person, before it picks up another one.
+    """
+    drawer = InstructionDrawer(
+        catalog=catalog, random_number_generator=Random(0), query_free_share=0.0
+    )
+    drawer.situation_balance = ChoiceBalance(shares={SituationKind.OCCUPIED_HAND: 1.0})
+
+    for instruction in draw_instructions(
+        drawer=drawer, world_graph=command_world, count=10
+    ):
+        held_identifier = instruction.state.held_object_identifier
+        hand_steps = [
+            step
+            for step in instruction.plan.steps
+            if isinstance(step, (PlaceStep, GiveStep, PickUpStep))
+        ]
+        assert held_identifier not in instruction.command_mentions[0].object_names
+        assert isinstance(hand_steps[0], PlaceStep)
+        assert hand_steps[0].item_name == held_identifier
+        assert command_world.places_by_identifier[
+            hand_steps[0].location
+        ].has_open_surface
+        assert isinstance(hand_steps[1], PickUpStep)
+
+
+@pytest.mark.parametrize(
+    ("requirements", "command_changes", "is_accepted"),
+    [
+        ({}, {}, True),
+        ({"allows_stand_alone": False}, {"stands_alone": True}, False),
+        ({"allows_stand_alone": True}, {"stands_alone": True}, True),
+        (
+            {"required_mentions": frozenset({"fridge_1", "apple"})},
+            {
+                "mentions": CommandVocabulary(
+                    location_identifiers=frozenset({"fridge_1"})
+                )
+            },
+            True,
+        ),
+        (
+            {"required_mentions": frozenset({"fridge_1", "apple"})},
+            {"mentions": CommandVocabulary(object_names=frozenset({"apple"}))},
+            True,
+        ),
+        (
+            {"required_mentions": frozenset({"fridge_1", "apple"})},
+            {"mentions": CommandVocabulary(object_names=frozenset({"cup"}))},
+            False,
+        ),
+    ],
+)
+def test_requirements_accept_a_command_that_stands_alone_and_mentions_what_they_require(
+    bind: Callable[..., list[BoundCommand]],
+    requirements: dict,
+    command_changes: dict,
+    is_accepted: bool,
+) -> None:
+    """
+    A command that stands alone is accepted only where one may, and a command is
+    accepted where one of the required identifiers or names is among the places or
+    objects it mentions.
+    """
+    command = replace(bind(path=("tellMeTalk",))[0], **command_changes)
+
+    assert (
+        CommandRequirements(
+            **{
+                "used_paths": frozenset(),
+                "is_single_stage": False,
+                "is_query_free": False,
+                "allows_stand_alone": True,
+                "required_mentions": frozenset(),
+            }
+            | requirements
+        ).accepts(command=command)
+        == is_accepted
+    )
+
+
+def test_only_styles_other_than_official_use_everyday_words(
+    catalog: CommandCatalog,
+    command_world: WorldGraph,
+) -> None:
+    """
+    No official sentence holds a word or topic that only the everyday lists have, while
+    the other styles use some of them.
+    """
+    official_words = {word for words in catalog.words.values() for word in words} | set(
+        catalog.talk
+    )
+    everyday_phrases = {
+        phrase
+        for phrase in (
+            *(word for words in catalog.everyday_words.values() for word in words),
+            *catalog.everyday_talk,
+        )
+        if phrase not in official_words
+    }
+    sentences = {}
+    for style in UtteranceStyle:
+        drawer = InstructionDrawer(catalog=catalog, random_number_generator=Random(0))
+        drawer.style_balance = ChoiceBalance(shares={style: 1.0})
+        sentences[style] = [
+            instruction.sentence.casefold()
+            for instruction in draw_instructions(
+                drawer=drawer, world_graph=command_world, count=12
+            )
+        ]
+
+    def uses_everyday_phrase(sentence: str) -> bool:
+        """
+        :param sentence: A sentence in lower case.
+        :return: Whether it holds a phrase that only the everyday lists have.
+        """
+        return any(
+            re.search(rf"\b{re.escape(phrase)}\b", sentence)
+            for phrase in everyday_phrases
+        )
+
+    assert not any(map(uses_everyday_phrase, sentences[UtteranceStyle.OFFICIAL]))
+    for style in set(UtteranceStyle) - {UtteranceStyle.OFFICIAL}:
+        assert any(map(uses_everyday_phrase, sentences[style]))

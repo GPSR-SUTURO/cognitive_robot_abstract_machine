@@ -15,7 +15,6 @@ from cramspeech.plan_dataset.dataset import (
     DatasetFileName,
     DatasetSplit,
     EpisodeGenerator,
-    OracleTrajectoryBuilder,
     TaskBundle,
 )
 from cramspeech.plan_dataset.planner import (
@@ -80,11 +79,7 @@ def test_mix_holds_the_oracle_conversations_and_its_share_of_chats(
 
     assert texts == [
         *(
-            formatter.render_conversation(
-                conversation=OracleTrajectoryBuilder(
-                    world_graph=episode.world_graph
-                ).build_conversation(drawn_instruction=episode.drawn_instruction)
-            )
+            formatter.render_conversation(conversation=episode.conversation)
             for episode in episodes
         ),
         "".join(
@@ -188,9 +183,7 @@ def test_plan_turn_prompt_is_the_oracle_conversation_up_to_its_plan(
     conversation.
     """
     episode = episodes[0]
-    conversation = OracleTrajectoryBuilder(
-        world_graph=episode.world_graph
-    ).build_conversation(drawn_instruction=episode.drawn_instruction)
+    conversation = episode.conversation
 
     task = PlanTurnTask.from_episode(episode=episode)
 
@@ -208,9 +201,7 @@ def test_plan_reward_is_the_reward_of_the_verified_plan(
     """
     episode = episodes[0]
     drawn_instruction = episode.drawn_instruction
-    conversation = OracleTrajectoryBuilder(
-        world_graph=episode.world_graph
-    ).build_conversation(drawn_instruction=drawn_instruction)
+    conversation = episode.conversation
     oracle_plan = drawn_instruction.plan.to_python_text()
     completions = [
         oracle_plan,

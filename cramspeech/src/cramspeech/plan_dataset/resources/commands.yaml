@@ -38,6 +38,26 @@ words:
   atLocPrep: [at]
   talkPrep: [to]
   onLocPrep: ["on"]
+  tellMeVerb: [tell me]
+  answerRequest: [answer my question]
+
+# Further words that every style but the official one draws from too, so that the
+# official style stays what the official generator writes. Each of them reads as correct
+# English in every template that uses its slot.
+everyday_words:
+  takeVerb: [grab]
+  placeVerb: [set, leave]
+  deliverVerb: [hand, pass]
+  bringVerb: [get, fetch, hand]
+  goVerb: [move, drive, head]
+  findVerb: [search for]
+  meetVerb: [visit]
+  greetVerb: [welcome, say hi to]
+  countVerb: [let me know how many, count and tell me how many]
+  followVerb: [go after, walk behind]
+  guideVerb: [bring, accompany]
+  tellMeVerb: [let me know]
+  answerRequest: [answer a question for me, reply to my question, respond to my question]
 
 # The features of a person the slot {persInfo} asks for.
 person_information: [name, pose, gesture]
@@ -53,6 +73,14 @@ talk:
   your teams affiliation: <team_affiliation>
   the day of the week: <weekday>
   the day of the month: <day_of_month>
+
+# Further topics for every style but the official one.
+everyday_talk:
+  who you are: <about_myself>
+  the current time: <time>
+  today's weekday: <weekday>
+  which team you are on: <team_name>
+  the name of your team: <team_name>
 
 templates:
   goToLoc:
@@ -252,6 +280,7 @@ followup_choices:
 # robot that the setup implies, in the words of the GPSR follow-ups.
 egpsr_templates:
   personRequest:
+    stands_alone: true
     text: "There is a person {atLocPrep} the {loc}, their request is: {FOLLOWUP:request}"
     meanings:
       - {kind: operator, location: loc}
@@ -288,11 +317,11 @@ household_templates:
       - {kind: held_object, object_words: obj}
       - {kind: place, location: plcmtLoc}
   tellMeTalk:
-    text: "{tellVerb} me {talk}"
+    text: "{tellMeVerb} {talk}"
     meanings:
       - {kind: tell, text: talk, listener: operator}
   answerMyQuestion:
-    text: "answer my question"
+    text: "{answerRequest}"
     meanings:
       - {kind: answer, listener: operator}
   answerPrsQuestion:
@@ -312,5 +341,28 @@ household_templates:
 # The patterns that turn a command into a polite request, with the command as {command}.
 polite_requests:
   - "Could you {command}, please?"
-  - "Please {command}."
+  - "Could you please {command}?"
   - "Would you {command}?"
+  - "Would you please {command}?"
+  - "Can you {command}?"
+  - "Can you please {command}?"
+  - "Please {command}."
+  - "Robot, please {command}."
+  - "Hey, could you {command}?"
+  - "I would like you to {command}."
+  - "I want you to {command}."
+  - "I need you to {command}."
+  - "I would appreciate it if you could {command}."
+  - "Would you be so kind as to {command}?"
+  - "Do me a favor and {command}."
+  - "Your task is to {command}."
+
+# What joins the commands of an instruction. The official style keeps its connector.
+official_connector: ", then "
+connectors: [", then ", ", and then "]
+# Only where no polite request wraps the commands.
+sentence_connectors: [". Then ", ". After that, "]
+
+# The fillers a transcribed sentence may start with, or may have before a "the".
+hesitations: [uh, um]
+openers: [okay, so, hey robot]

@@ -6,173 +6,42 @@ instruction, the splits of a dataset and their export.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from abc import ABC, abstractmethod
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from hashlib import sha256
+from math import ceil
 from pathlib import Path
 from random import Random
 
 from krrood.adapters.json_field import JSONField
 from krrood.adapters.json_serializer import from_json, to_json
 from krrood.utils import get_full_class_name
-from typing_extensions import Any, Iterable, Sequence
+from typing_extensions import Any, Iterable, Iterator, Self, Sequence
 
 from cramspeech.plan_dataset.command_binder import (
+    ChoiceBalance,
     DrawnInstruction,
     InstructionDrawer,
+    UtteranceStyle,
 )
 from cramspeech.plan_dataset.commands import (
     CommandCatalog,
+    CommandFamily,
 )
 from cramspeech.plan_dataset.exceptions import (
     TooFewWorlds,
 )
-from cramspeech.planning_core.conversation import (
-    PlanningConversation,
-    PlanTurn,
-    QueryExchange,
-    QueryTurn,
+from cramspeech.plan_dataset.simulation import SituationKind
+from cramspeech.plan_dataset.trajectories import (
+    OracleTrajectoryBuilder,
+    QueryStrategy,
 )
-from cramspeech.planning_core.plan_language import (
-    FindObjectStep,
-    NavigateToLocationStep,
-    NavigateToPersonStep,
-    PickUpStep,
-    PlanKeyword,
-    PlanStep,
-)
+from cramspeech.planning_core.conversation import PlanningConversation
 from cramspeech.planning_core.eql import EqlQuery, WorldQueryEngine
 from cramspeech.planning_core.world import WorldGraph
-
-
-# %% oracle
-@dataclass(kw_only=True)
-class OracleTrajectoryBuilder:
-    """
-    Writes the conversation of a model that knows the plan and asks for each location
-    of it before the plan names it, apart from where the robot stands.
-    """
-
-    world_graph: WorldGraph
-    """
-    The world as the map of the episode shows it.
-    """
-
-    def build_conversation(
-        self, *, drawn_instruction: DrawnInstruction
-    ) -> PlanningConversation:
-        """
-        :param drawn_instruction: An instruction about the world, with its plan.
-        :return: One query per location of the plan that no earlier answer named, in
-            the order the plan names them, and then the plan.
-        """
-        state = drawn_instruction.state
-        robot_location = state.robot_location
-        engine = WorldQueryEngine(
-            world_graph=state.believed_world_graph(world_graph=self.world_graph),
-            open_containers=state.open_containers,
-            revealed_location_identifiers={robot_location},
-        )
-        steps = drawn_instruction.plan.steps
-        exchanges = []
-        for index, step in enumerate(steps):
-            for location in self.location_identifiers(step=step):
-                if location in engine.revealed_location_identifiers:
-                    continue
-                query = self.choose_query(
-                    engine=engine, location=location, later_steps=steps[index + 1 :]
-                )
-                exchanges.append(
-                    QueryExchange(
-                        turn=QueryTurn(queries=(query,)),
-                        responses=(engine.execute_query(query=query).text,),
-                    )
-                )
-        return PlanningConversation(
-            instruction=drawn_instruction.sentence,
-            robot_location=robot_location,
-            exchanges=tuple(exchanges),
-            plan_turn=PlanTurn(plan=drawn_instruction.plan),
-        )
-
-    @staticmethod
-    def location_identifiers(*, step: PlanStep) -> tuple[str, ...]:
-        """
-        :param step: A step of a plan.
-        :return: The rooms and places the step names.
-        """
-        return tuple(
-            value
-            for keyword, value in step.keyword_arguments().items()
-            if keyword in (PlanKeyword.LOCATION, PlanKeyword.DESTINATION)
-        )
-
-    def choose_query(
-        self,
-        *,
-        engine: WorldQueryEngine,
-        location: str,
-        later_steps: tuple[PlanStep, ...],
-    ) -> EqlQuery:
-        """
-        :param engine: The query tool of the conversation.
-        :param location: A room or place that no answer has named yet.
-        :param later_steps: The steps after the one that names the location.
-        :return: The first query of :meth:`candidate_queries` whose answer names the
-            location.
-        """
-        return next(
-            query
-            for query in self.candidate_queries(
-                location=location, later_steps=later_steps
-            )
-            if location in engine.answer_query(query=query).location_identifiers
-        )
-
-    def candidate_queries(
-        self, *, location: str, later_steps: tuple[PlanStep, ...]
-    ) -> list[EqlQuery]:
-        """
-        :param location: A room or place to reveal.
-        :param later_steps: The steps after the one that names the location.
-        :return: The object the plan looks for or takes there, then the words for the
-            location from its type to its identifier, which always reveals it.
-        """
-        queries = []
-        object_word = self.searched_object_word(later_steps=later_steps)
-        if object_word is not None:
-            queries.append(EqlQuery.from_object_word(word=object_word))
-        if location in self.world_graph.rooms_by_identifier:
-            room = self.world_graph.rooms_by_identifier[location]
-            return [
-                *queries,
-                EqlQuery.from_room_word(word=room.kind),
-                EqlQuery.from_room_word(word=location),
-            ]
-        place = self.world_graph.places_by_identifier[location]
-        room = self.world_graph.rooms_by_identifier[place.room_identifier]
-        return [
-            *queries,
-            EqlQuery.from_place_words(place_word=place.label),
-            EqlQuery.from_place_words(place_word=place.label, room_word=room.kind),
-            EqlQuery.from_place_words(place_word=location),
-        ]
-
-    def searched_object_word(self, *, later_steps: tuple[PlanStep, ...]) -> str | None:
-        """
-        :param later_steps: The steps after a step that names a location.
-        :return: The type of the first object the plan finds or takes before the robot
-            moves on, or none.
-        """
-        for step in later_steps:
-            if isinstance(step, (NavigateToLocationStep, NavigateToPersonStep)):
-                return None
-            if not isinstance(step, (FindObjectStep, PickUpStep)):
-                continue
-            if step.item_name in self.world_graph.objects_by_identifier:
-                return self.world_graph.objects_by_identifier[step.item_name].label
-            return step.item_name
-        return None
 
 
 # %% episodes
@@ -245,18 +114,22 @@ class TaskBundle:
     The queries of the oracle, their answers and the plan.
     """
 
+    query_strategy: QueryStrategy
+    """
+    How the oracle asked. An episode in which the strategy changed nothing has
+    :attr:`QueryStrategy.ONE_BY_ONE`.
+    """
+
     def shown_identifiers(self, *, queries: Sequence[EqlQuery]) -> frozenset[str]:
         """
         :param queries: The queries of a planner, in order.
         :return: The identifiers a plan may name after them: those of the drawn
             instruction, without the rooms, places and objects that no answer showed
-            and the robot does not stand at, the held objects included.
+            and the robot does not stand at.
         """
         state = self.drawn_instruction.state
-        engine = WorldQueryEngine(
-            world_graph=state.believed_world_graph(world_graph=self.world_graph),
-            open_containers=state.open_containers,
-            revealed_location_identifiers={state.robot_location},
+        engine = WorldQueryEngine.from_snapshot(
+            snapshot=state.to_believed_snapshot(world_graph=self.world_graph)
         )
         for query in queries:
             engine.execute_query(query=query)
@@ -359,6 +232,23 @@ class EpisodeGenerator:
     The split each instruction so far belongs to, by its sentence in lower case.
     """
 
+    stream_name: str = ""
+    """
+    Tells the draws of one shard of a split from those of every other shard.
+    """
+
+    strategy_shares: dict[QueryStrategy, float] = field(
+        default_factory=lambda: {
+            QueryStrategy.ONE_BY_ONE: 0.5,
+            QueryStrategy.BATCHED: 0.2,
+            QueryStrategy.SPECIFIC: 0.2,
+            QueryStrategy.RECOVERING: 0.1,
+        }
+    )
+    """
+    The share of the episodes each query strategy gets.
+    """
+
     def generate_split(
         self,
         *,
@@ -376,9 +266,10 @@ class EpisodeGenerator:
         """
         drawer = InstructionDrawer(
             catalog=self.catalog,
-            random_number_generator=Random(f"{self.seed}:{split}"),
+            random_number_generator=Random(f"{self.seed}:{split}:{self.stream_name}"),
             maximum_expanded_states=self.maximum_expanded_states,
         )
+        strategy_balance = ChoiceBalance(shares=self.strategy_shares)
         episodes = []
         for world_graph in world_graphs:
             if (
@@ -390,6 +281,7 @@ class EpisodeGenerator:
                 split=split,
                 world_graph=world_graph,
                 drawer=drawer,
+                strategy_balance=strategy_balance,
                 episode_count=min(
                     self.episodes_per_world, episode_count - len(episodes)
                 ),
@@ -408,12 +300,14 @@ class EpisodeGenerator:
         split: DatasetSplit,
         world_graph: WorldGraph,
         drawer: InstructionDrawer,
+        strategy_balance: ChoiceBalance[QueryStrategy],
         episode_count: int,
     ) -> list[TaskBundle]:
         """
         :param split: The split the episodes belong to.
         :param world_graph: The world of the episodes.
         :param drawer: Draws the instructions of the split.
+        :param strategy_balance: Chooses how the oracle asks, and keeps count.
         :param episode_count: How many episodes the world gives at most.
         :return: Episodes with different instructions that no other split has.
         """
@@ -433,16 +327,61 @@ class EpisodeGenerator:
                 continue
             sentences.add(sentence)
             drawer.record_kept_instruction(drawn_instruction=drawn_instruction)
+            strategy = strategy_balance.choose_rarest(
+                random_number_generator=drawer.random_number_generator
+            )
+            builder = OracleTrajectoryBuilder(
+                world_graph=world_graph, strategy=strategy
+            )
+            conversation = builder.build_conversation(
+                drawn_instruction=drawn_instruction
+            )
+            if strategy is not QueryStrategy.ONE_BY_ONE and conversation == replace(
+                builder, strategy=QueryStrategy.ONE_BY_ONE
+            ).build_conversation(drawn_instruction=drawn_instruction):
+                strategy = QueryStrategy.ONE_BY_ONE
+            strategy_balance.record_choice(choice=strategy)
             episodes.append(
                 TaskBundle(
                     world_graph=world_graph,
                     drawn_instruction=drawn_instruction,
-                    conversation=OracleTrajectoryBuilder(
-                        world_graph=world_graph
-                    ).build_conversation(drawn_instruction=drawn_instruction),
+                    conversation=conversation,
+                    query_strategy=strategy,
                 )
             )
         return episodes
+
+    def claim_episodes(
+        self, *, split: DatasetSplit, episodes: Iterable[TaskBundle]
+    ) -> None:
+        """
+        :param split: A split that has been drawn.
+        :param episodes: Its episodes, whose world and instruction no later split draws.
+        """
+        for episode in episodes:
+            self.split_by_world[episode.world_graph.source_digest] = split
+            self.split_by_instruction[episode.drawn_instruction.sentence.casefold()] = (
+                split
+            )
+
+
+# %% worlds
+@dataclass(kw_only=True)
+class WorldGraphSource(ABC):
+    """
+    Worlds that a split draws its episodes in, which can be read in stripes.
+    """
+
+    @abstractmethod
+    def read_world_graphs(
+        self, *, start: int = 0, stride: int = 1
+    ) -> Iterator[WorldGraph]:
+        """
+        :param start: The number of the first world to take.
+        :param stride: How many worlds lie between two that are taken, plus one.
+        :return: Every *stride*-th world from *start* on, in order. The worlds in
+            between are skipped before they are parsed.
+        """
 
 
 # %% export
@@ -457,15 +396,114 @@ class SplitSource:
     The split.
     """
 
-    world_graphs: Iterable[WorldGraph]
+    world_source: WorldGraphSource
     """
-    The worlds the split draws its episodes in, in order.
+    The worlds the split draws its episodes in.
     """
 
     episode_count: int
     """
     How many episodes the split gets.
     """
+
+
+@dataclass(frozen=True, kw_only=True)
+class SplitSummary:
+    """
+    What the file of a split holds.
+    """
+
+    episode_count: int
+    """
+    How many episodes the split holds.
+    """
+
+    file_digest: str
+    """
+    The SHA-256 digest of the file of the split, which proves that it is unchanged.
+    """
+
+    distinct_sentence_count: int
+    """
+    How many different instructions the episodes have, ignoring case.
+    """
+
+    command_family_counts: dict[CommandFamily, int]
+    """
+    How many commands each family of commands gave.
+    """
+
+    situation_counts: dict[SituationKind, int]
+    """
+    How many episodes each situation gave.
+    """
+
+    style_counts: dict[UtteranceStyle, int]
+    """
+    How many episodes each way of speaking gave.
+    """
+
+    strategy_counts: dict[QueryStrategy, int]
+    """
+    How many episodes each query strategy gave.
+    """
+
+    query_counts: dict[int, int]
+    """
+    How many episodes asked a number of queries, the mistakes not counted.
+    """
+
+    @classmethod
+    def from_episodes(
+        cls,
+        *,
+        episodes: Sequence[TaskBundle],
+        file_digest: str,
+        catalog: CommandCatalog,
+    ) -> Self:
+        """
+        :param episodes: The episodes of a split, in the order of its file.
+        :param file_digest: The digest of the file.
+        :param catalog: The commands the instructions are made of.
+        :return: The counts over the episodes.
+        """
+        family_by_path = {
+            path: family
+            for family, paths in catalog.paths_by_family.items()
+            for path in paths
+        }
+        return cls(
+            episode_count=len(episodes),
+            file_digest=file_digest,
+            distinct_sentence_count=len(
+                {episode.drawn_instruction.sentence.casefold() for episode in episodes}
+            ),
+            command_family_counts=dict(
+                Counter(
+                    family_by_path[path]
+                    for episode in episodes
+                    for path in episode.drawn_instruction.command_paths
+                )
+            ),
+            situation_counts=dict(
+                Counter(
+                    episode.drawn_instruction.situation_kind for episode in episodes
+                )
+            ),
+            style_counts=dict(
+                Counter(episode.drawn_instruction.style for episode in episodes)
+            ),
+            strategy_counts=dict(
+                Counter(episode.query_strategy for episode in episodes)
+            ),
+            query_counts=dict(
+                sorted(
+                    Counter(
+                        len(episode.conversation.queries) for episode in episodes
+                    ).items()
+                )
+            ),
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -479,15 +517,60 @@ class DatasetManifest:
     The seed of the episodes.
     """
 
-    episode_counts: dict[DatasetSplit, int]
+    splits: dict[DatasetSplit, SplitSummary]
     """
-    How many episodes each split holds.
+    What the file of each split holds.
     """
 
-    file_digests: dict[DatasetSplit, str]
+
+@dataclass(frozen=True, kw_only=True)
+class ShardTask:
     """
-    The SHA-256 digest of the file of each split, which proves that it is unchanged.
+    One shard of a split source: the episodes of a stripe of its worlds, which a worker
+    process can draw alone.
     """
+
+    generator: EpisodeGenerator
+    """
+    Draws the shard, with the worlds and instructions that earlier splits have taken.
+    """
+
+    split: DatasetSplit
+    """
+    The split of the shard.
+    """
+
+    world_source: WorldGraphSource
+    """
+    The worlds of the whole split source.
+    """
+
+    shard_number: int
+    """
+    Which stripe of the worlds the shard draws in.
+    """
+
+    shard_count: int
+    """
+    How many shards the split source has, which is the stride of the stripes.
+    """
+
+    episode_count: int
+    """
+    How many episodes the shard draws.
+    """
+
+    def draw_episodes(self) -> list[TaskBundle]:
+        """
+        :return: The episodes of the shard.
+        """
+        return self.generator.generate_split(
+            split=self.split,
+            world_graphs=self.world_source.read_world_graphs(
+                start=self.shard_number, stride=self.shard_count
+            ),
+            episode_count=self.episode_count,
+        )
 
 
 @dataclass(kw_only=True)
@@ -506,6 +589,17 @@ class DatasetExporter:
     Draws the episodes.
     """
 
+    worker_count: int = 1
+    """
+    How many processes draw at once. It changes the speed of the export, never its
+    files.
+    """
+
+    episodes_per_shard: int = 100
+    """
+    How many episodes one shard draws.
+    """
+
     def export(self, *, split_sources: Sequence[SplitSource]) -> DatasetManifest:
         """
         :param split_sources: The worlds of the splits, in the order they are drawn,
@@ -514,30 +608,60 @@ class DatasetExporter:
         :return: The manifest, which is written next to the files of the splits.
         """
         episodes_by_split: dict[DatasetSplit, list[TaskBundle]] = {}
-        for source in split_sources:
-            episodes_by_split.setdefault(source.split, []).extend(
-                self.generator.generate_split(
-                    split=source.split,
-                    world_graphs=source.world_graphs,
-                    episode_count=source.episode_count,
-                )
-            )
+        for source_number, source in enumerate(split_sources):
+            episodes = self.draw_source(source=source, source_number=source_number)
+            self.generator.claim_episodes(split=source.split, episodes=episodes)
+            episodes_by_split.setdefault(source.split, []).extend(episodes)
         self.output_directory.mkdir(parents=True, exist_ok=True)
-        file_digests = {}
+        summaries = {}
         for split, episodes in episodes_by_split.items():
             text = "".join(episode.to_json_line() for episode in episodes)
             (
                 self.output_directory / f"{split}{DatasetFileName.EPISODE_SUFFIX}"
             ).write_text(text, encoding="utf-8")
-            file_digests[split] = sha256(text.encode()).hexdigest()
-        manifest = DatasetManifest(
-            seed=self.generator.seed,
-            episode_counts={
-                split: len(episodes) for split, episodes in episodes_by_split.items()
-            },
-            file_digests=file_digests,
-        )
+            summaries[split] = SplitSummary.from_episodes(
+                episodes=episodes,
+                file_digest=sha256(text.encode()).hexdigest(),
+                catalog=self.generator.catalog,
+            )
+        manifest = DatasetManifest(seed=self.generator.seed, splits=summaries)
         (self.output_directory / DatasetFileName.MANIFEST).write_text(
             json.dumps(to_json(manifest), indent=2), encoding="utf-8"
         )
         return manifest
+
+    def draw_source(
+        self, *, source: SplitSource, source_number: int
+    ) -> list[TaskBundle]:
+        """
+        :param source: The worlds of a split and how many episodes they give.
+        :param source_number: The place of the source among all sources of the export.
+        :return: Its episodes, drawn in shards of :attr:`episodes_per_shard`, each with
+            a generator of its own. The shards are the same for any number of workers.
+        """
+        shard_count = ceil(source.episode_count / self.episodes_per_shard)
+        tasks = [
+            ShardTask(
+                generator=replace(
+                    self.generator,
+                    stream_name=f"{source_number}:{shard_number}",
+                    split_by_world=dict(self.generator.split_by_world),
+                    split_by_instruction=dict(self.generator.split_by_instruction),
+                ),
+                split=source.split,
+                world_source=source.world_source,
+                shard_number=shard_number,
+                shard_count=shard_count,
+                episode_count=min(
+                    self.episodes_per_shard,
+                    source.episode_count - shard_number * self.episodes_per_shard,
+                ),
+            )
+            for shard_number in range(shard_count)
+        ]
+        if self.worker_count == 1:
+            shards = list(map(ShardTask.draw_episodes, tasks))
+        else:
+            with ProcessPoolExecutor(max_workers=self.worker_count) as pool:
+                shards = list(pool.map(ShardTask.draw_episodes, tasks))
+        return [episode for shard in shards for episode in shard]

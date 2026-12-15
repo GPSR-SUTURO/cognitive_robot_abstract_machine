@@ -689,7 +689,14 @@ class PlaceAction(ObjectRelease, ActionDefinition[PlaceStep]):
     def propose_candidates(
         self, *, state: SymbolicState, search: CommandSearch
     ) -> Iterator[PlaceStep]:
-        if state.held_object_identifier is not None:
+        if state.held_object_identifier is None:
+            return
+        place = search.engine.world_graph.places_by_identifier.get(state.robot_location)
+        if state.held_object_identifier in search.objects_to_place or (
+            place is not None
+            and place.has_open_surface
+            and state.person_beside_robot is None
+        ):
             for name in search.object_names:
                 yield PlaceStep(item_name=name, location=state.robot_location)
 
@@ -721,7 +728,7 @@ class GiveAction(ObjectRelease, ActionDefinition[GiveStep]):
     def propose_candidates(
         self, *, state: SymbolicState, search: CommandSearch
     ) -> Iterator[GiveStep]:
-        if state.held_object_identifier is None:
+        if state.held_object_identifier not in search.objects_to_give:
             return
         reachable = search.reachable_person_names(state=state)
         for name in search.object_names:

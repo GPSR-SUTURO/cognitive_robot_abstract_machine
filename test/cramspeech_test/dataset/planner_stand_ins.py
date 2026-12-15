@@ -17,7 +17,7 @@ from cramspeech.planning_core.exceptions import (
     PlanLanguageError,
 )
 from cramspeech.planning_core.world import (
-    WorldGraph,
+    WorldSnapshot,
 )
 
 
@@ -37,9 +37,7 @@ class PlannerRepeatingConversations(InstructionPlanner):
         self,
         *,
         instruction: str,
-        world_graph: WorldGraph,
-        robot_location: str,
-        open_containers: frozenset[str] = frozenset(),
+        snapshot: WorldSnapshot,
     ) -> PlanningConversation | PlanLanguageError:
         return self.conversations_by_instruction[instruction]
 
@@ -54,9 +52,7 @@ class PlannerWritingNothing(InstructionPlanner):
         self,
         *,
         instruction: str,
-        world_graph: WorldGraph,
-        robot_location: str,
-        open_containers: frozenset[str] = frozenset(),
+        snapshot: WorldSnapshot,
     ) -> PlanningConversation | PlanLanguageError:
         return MalformedPlanStatement(statement_text="")
 

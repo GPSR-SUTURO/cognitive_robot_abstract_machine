@@ -207,10 +207,8 @@ class ConversationRolloutRunner:
         prompt_text = self.render_first_prompt(episode=episode)
         return ConversationRollout(
             episode=episode,
-            engine=WorldQueryEngine(
-                world_graph=state.believed_world_graph(world_graph=episode.world_graph),
-                open_containers=state.open_containers,
-                revealed_location_identifiers={state.robot_location},
+            engine=WorldQueryEngine.from_snapshot(
+                snapshot=state.to_believed_snapshot(world_graph=episode.world_graph)
             ),
             prompt_text=prompt_text,
             prompt_token_ids=self.tokenizer.encode_text(text=prompt_text),

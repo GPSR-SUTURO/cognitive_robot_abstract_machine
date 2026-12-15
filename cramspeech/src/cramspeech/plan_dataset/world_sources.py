@@ -11,13 +11,14 @@ import argparse
 import gzip
 import json
 import logging
+import os
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from functools import cached_property
 from hashlib import sha256
-from itertools import islice
+from itertools import cycle, islice
 from pathlib import Path
 from random import Random
 
@@ -67,7 +68,9 @@ from cramspeech.plan_dataset.dataset import (
     DatasetSplit,
     EpisodeGenerator,
     SplitSource,
+    WorldGraphSource,
 )
+from cramspeech.planning_core.conversation import MultiTurnChatFormatter
 from cramspeech.planning_core.world import (
     PlaceCapability,
     PlaceNode,
@@ -374,7 +377,7 @@ class ProcthorItem:
 
 
 @dataclass(kw_only=True)
-class ProcthorWorldGraphSource:
+class ProcthorWorldGraphSource(WorldGraphSource):
     """
     Reads the houses of a ProcTHOR archive.
     """
@@ -382,6 +385,17 @@ class ProcthorWorldGraphSource:
     archive_path: Path
     """
     A compressed file with one house in JSON per line, such as ``train.jsonl.gz``.
+    """
+
+    first_house: int = 0
+    """
+    The number of the first house of the archive the source reads.
+    """
+
+    end_house: int | None = None
+    """
+    The number after the last house the source reads, or none for all houses to the
+    end of the archive.
     """
 
     top_height_tolerance: float = 0.02
@@ -419,14 +433,17 @@ class ProcthorWorldGraphSource:
         }
         return modeled_types | unmodeled_furniture | renamed_types
 
-    def read_world_graphs(self) -> Iterator[WorldGraph]:
+    def read_world_graphs(
+        self, *, start: int = 0, stride: int = 1
+    ) -> Iterator[WorldGraph]:
         """
-        :return: The graph of each house, in the order of the archive.
         :raises UnknownRoomKind: If a house has a room of no known kind.
         """
         archive_name, *_ = self.archive_path.name.split(".")
         with gzip.open(self.archive_path) as archive:
-            for house_number, line in enumerate(archive):
+            for house_number, line in islice(
+                enumerate(archive), self.first_house + start, self.end_house, stride
+            ):
                 yield self.read_house(
                     line=line.rstrip(),
                     world_identifier=f"{archive_name}_{house_number:05}",
@@ -568,8 +585,46 @@ class ObjectSpawner:
             )
         return builder.build(
             world_identifier=world_graph.world_identifier,
-            source_digest=WorldGraphReader.compute_digest(builder=builder),
+            source_digest=builder.compute_digest(),
         )
+
+
+@dataclass(kw_only=True)
+class FurnishedMapSource(WorldGraphSource):
+    """
+    The predefined CRAM maps in turn, each time with other objects, without end.
+    """
+
+    predefined_maps: tuple[type[WorldSource], ...]
+    """
+    The maps.
+    """
+
+    seed: str
+    """
+    Makes the objects the same on every run, with the number of the stripe added.
+    """
+
+    def read_world_graphs(
+        self, *, start: int = 0, stride: int = 1
+    ) -> Iterator[WorldGraph]:
+        """
+        Differs from :meth:`WorldGraphSource.read_world_graphs` in drawing other objects
+        for each *start*, so that a stripe is a stream of worlds of its own.
+        """
+        maps = [
+            WorldGraphReader(world=world_source().create_world()).read_world_graph(
+                world_identifier=to_snake_case(world_source.__name__)
+            )
+            for world_source in self.predefined_maps
+        ]
+        spawner = ObjectSpawner()
+        random_number_generator = Random(f"{self.seed}:{start}")
+        for world_graph in islice(cycle(maps), start, None):
+            yield spawner.spawn_objects(
+                world_graph=world_graph,
+                random_number_generator=random_number_generator,
+            )
 
 
 # %% export
@@ -619,6 +674,16 @@ class ExportOption(StrEnum):
     Sets :attr:`DatasetExportCommandLine.train_episode_count`.
     """
 
+    WORKERS = "--workers"
+    """
+    Sets :attr:`DatasetExportCommandLine.worker_count`.
+    """
+
+    PREVIEW = "--preview"
+    """
+    Sets :attr:`DatasetExportCommandLine.preview_episode_count`.
+    """
+
 
 @dataclass(kw_only=True)
 class DatasetExportCommandLine:
@@ -641,32 +706,32 @@ class DatasetExportCommandLine:
     Makes the dataset the same on every run.
     """
 
-    train_episode_count: int = 1500
+    train_episode_count: int = 8000
     """
     How many episodes the training split gets.
     """
 
-    validation_episode_count: int = 200
+    validation_episode_count: int = 400
     """
     How many episodes the validation split gets.
     """
 
-    test_episode_count: int = 200
+    test_episode_count: int = 400
     """
     How many episodes the test split gets.
     """
 
-    out_of_distribution_episode_count: int = 100
+    out_of_distribution_episode_count: int = 250
     """
     How many episodes the predefined CRAM maps give for testing.
     """
 
-    benchmark_house_episode_count: int = 170
+    benchmark_house_episode_count: int = 200
     """
     How many episodes of the benchmark are in validation houses of its own.
     """
 
-    benchmark_map_episode_count: int = 30
+    benchmark_map_episode_count: int = 50
     """
     How many episodes of the benchmark are on the predefined CRAM maps, with other
     instructions than the out-of-distribution split.
@@ -686,21 +751,56 @@ class DatasetExportCommandLine:
     The CRAM maps that no training house resembles.
     """
 
+    worker_count: int = field(default_factory=lambda: os.cpu_count() or 1)
+    """
+    How many processes draw the episodes at once. It changes the speed, never the files.
+    """
+
+    preview_episode_count: int = 0
+    """
+    How many training episodes to show in the log instead of writing the dataset, or 0
+    to write it.
+    """
+
     @classmethod
     def run(cls) -> None:
         """
-        Read the settings from the command line and write the dataset.
+        Read the settings from the command line and write the dataset, or show a
+        preview of it.
         """
         logging.basicConfig(level=logging.INFO)
         settings = cls.from_arguments(arguments=sys.argv[1:])
-        manifest = DatasetExporter(
+        logger = logging.getLogger(__name__)
+        exporter = DatasetExporter(
             output_directory=settings.output_directory,
             generator=EpisodeGenerator(
                 catalog=CommandCatalog.from_resource(), seed=settings.seed
             ),
-        ).export(split_sources=settings.split_sources())
-        logging.getLogger(__name__).info(
-            "Wrote %s into %s.", manifest.episode_counts, settings.output_directory
+            worker_count=settings.worker_count,
+        )
+        if settings.preview_episode_count:
+            [training_source, *_] = settings.split_sources()
+            formatter = MultiTurnChatFormatter()
+            for episode in exporter.draw_source(
+                source=replace(
+                    training_source, episode_count=settings.preview_episode_count
+                ),
+                source_number=0,
+            ):
+                logger.info(
+                    "%s\n%s",
+                    episode.query_strategy,
+                    formatter.render_conversation(conversation=episode.conversation),
+                )
+            return
+        manifest = exporter.export(split_sources=settings.split_sources())
+        logger.info(
+            "Wrote %s into %s.",
+            {
+                split: summary.episode_count
+                for split, summary in manifest.splits.items()
+            },
+            settings.output_directory,
         )
 
     @classmethod
@@ -738,12 +838,26 @@ class DatasetExportCommandLine:
             default=defaults.train_episode_count,
             help=f"episodes of the training split (default: {defaults.train_episode_count})",
         )
+        parser.add_argument(
+            ExportOption.WORKERS,
+            type=int,
+            default=defaults.worker_count,
+            help=f"processes that draw at once (default: {defaults.worker_count})",
+        )
+        parser.add_argument(
+            ExportOption.PREVIEW,
+            type=int,
+            default=defaults.preview_episode_count,
+            help="show this many training episodes in the log and write nothing",
+        )
         options = parser.parse_args(arguments)
         return cls(
             archive_directory=options.archive_directory,
             output_directory=options.output_directory,
             seed=options.seed,
             train_episode_count=options.train_episodes,
+            worker_count=options.workers,
+            preview_episode_count=options.preview,
         )
 
     def split_sources(self) -> list[SplitSource]:
@@ -754,76 +868,67 @@ class DatasetExportCommandLine:
         return [
             SplitSource(
                 split=DatasetSplit.TRAIN,
-                world_graphs=self.read_houses(archive_name=ProcthorArchiveName.TRAIN),
+                world_source=self.read_houses(archive_name=ProcthorArchiveName.TRAIN),
                 episode_count=self.train_episode_count,
             ),
             SplitSource(
                 split=DatasetSplit.VALIDATION,
-                world_graphs=islice(
-                    self.read_houses(archive_name=ProcthorArchiveName.VALIDATION),
-                    self.first_benchmark_house,
+                world_source=self.read_houses(
+                    archive_name=ProcthorArchiveName.VALIDATION,
+                    end_house=self.first_benchmark_house,
                 ),
                 episode_count=self.validation_episode_count,
             ),
             SplitSource(
                 split=DatasetSplit.TEST,
-                world_graphs=self.read_houses(archive_name=ProcthorArchiveName.TEST),
+                world_source=self.read_houses(archive_name=ProcthorArchiveName.TEST),
                 episode_count=self.test_episode_count,
             ),
             SplitSource(
                 split=DatasetSplit.OUT_OF_DISTRIBUTION,
-                world_graphs=self.furnish_maps(
-                    random_number_generator=Random(
-                        f"{self.seed}:{DatasetSplit.OUT_OF_DISTRIBUTION}"
-                    )
-                ),
+                world_source=self.furnish_maps(split=DatasetSplit.OUT_OF_DISTRIBUTION),
                 episode_count=self.out_of_distribution_episode_count,
             ),
             SplitSource(
                 split=DatasetSplit.BENCHMARK,
-                world_graphs=islice(
-                    self.read_houses(archive_name=ProcthorArchiveName.VALIDATION),
-                    self.first_benchmark_house,
-                    None,
+                world_source=self.read_houses(
+                    archive_name=ProcthorArchiveName.VALIDATION,
+                    first_house=self.first_benchmark_house,
                 ),
                 episode_count=self.benchmark_house_episode_count,
             ),
             SplitSource(
                 split=DatasetSplit.BENCHMARK,
-                world_graphs=self.furnish_maps(
-                    random_number_generator=Random(
-                        f"{self.seed}:{DatasetSplit.BENCHMARK}"
-                    )
-                ),
+                world_source=self.furnish_maps(split=DatasetSplit.BENCHMARK),
                 episode_count=self.benchmark_map_episode_count,
             ),
         ]
 
-    def read_houses(self, *, archive_name: ProcthorArchiveName) -> Iterator[WorldGraph]:
+    def read_houses(
+        self,
+        *,
+        archive_name: ProcthorArchiveName,
+        first_house: int = 0,
+        end_house: int | None = None,
+    ) -> ProcthorWorldGraphSource:
         """
         :param archive_name: The archive of a split of the houses.
-        :return: Its houses, in order.
+        :param first_house: The number of the first house to read.
+        :param end_house: The number after the last house to read, or none for all.
+        :return: The source of those houses.
         """
         return ProcthorWorldGraphSource(
-            archive_path=self.archive_directory / archive_name
-        ).read_world_graphs()
+            archive_path=self.archive_directory / archive_name,
+            first_house=first_house,
+            end_house=end_house,
+        )
 
-    def furnish_maps(self, *, random_number_generator: Random) -> Iterator[WorldGraph]:
+    def furnish_maps(self, *, split: DatasetSplit) -> FurnishedMapSource:
         """
-        :param random_number_generator: Chooses the objects of each map.
-        :return: The predefined maps in turn, each time with other objects, without
-            end.
+        :param split: The split the maps are for, which gives them other objects than
+            the maps of another split.
+        :return: The source of the predefined maps.
         """
-        maps = [
-            WorldGraphReader(world=world_source().create_world()).read_world_graph(
-                world_identifier=to_snake_case(world_source.__name__)
-            )
-            for world_source in self.predefined_maps
-        ]
-        spawner = ObjectSpawner()
-        while True:
-            for world_graph in maps:
-                yield spawner.spawn_objects(
-                    world_graph=world_graph,
-                    random_number_generator=random_number_generator,
-                )
+        return FurnishedMapSource(
+            predefined_maps=self.predefined_maps, seed=f"{self.seed}:{split}"
+        )
