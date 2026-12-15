@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from krrood.adapters.json_serializer import from_json, to_json
-from typing_extensions import Any, Self, Sequence
+from typing_extensions import TYPE_CHECKING, Any, Self, Sequence
 
 from cramspeech.plan_dataset.command_binder import (
     DrawnInstruction,
@@ -38,6 +38,9 @@ from cramspeech.planning_core.conversation import (
     MultiTurnChatFormatter,
 )
 from cramspeech.planning_core.world import WorldGraph
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
 
 
 # %% files
@@ -113,6 +116,97 @@ class TrainingChat(JsonLineRecord):
     """
 
 
+# %% tokens
+@dataclass(frozen=True, kw_only=True)
+class TokenizedChat:
+    """
+    The tokens of a training chat.
+    """
+
+    input_ids: list[int]
+    """
+    The tokens, with none added to those of the text.
+    """
+
+    assistant_mask: list[int]
+    """
+    One for every token the model learns to write, zero for every other.
+    """
+
+    @classmethod
+    def from_chat(
+        cls, *, chat: TrainingChat, tokenizer: PreTrainedTokenizerBase
+    ) -> Self:
+        """
+        :param chat: The chat to learn.
+        :param tokenizer: The tokenizer of the model.
+        :return: Its tokens, each learned if it begins inside a learned part.
+        """
+        learned_characters = [part.is_learned for part in chat.parts for _ in part.text]
+        encoding = tokenizer(
+            "".join(part.text for part in chat.parts),
+            add_special_tokens=False,
+            return_offsets_mapping=True,
+        )
+        return cls(
+            input_ids=encoding.input_ids,
+            assistant_mask=[
+                int(learned_characters[start]) for start, _ in encoding.offset_mapping
+            ],
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class TokenizedChatSelection:
+    """
+    The chats that fit into a model, which are never cut, since a chat ends in what the
+    model has to learn.
+    """
+
+    chats: tuple[TokenizedChat, ...]
+    """
+    The chats that fit, in order.
+    """
+
+    left_out_count: int
+    """
+    How many chats were too long.
+    """
+
+    @classmethod
+    def from_chats(
+        cls,
+        *,
+        chats: Sequence[TrainingChat],
+        tokenizer: PreTrainedTokenizerBase,
+        maximum_token_count: int,
+    ) -> Self:
+        """
+        :param chats: The chats to learn.
+        :param tokenizer: The tokenizer of the model.
+        :param maximum_token_count: The most tokens a chat may have.
+        :return: The chats that fit, with a warning in the log if any does not.
+        """
+        tokenized_chats = [
+            TokenizedChat.from_chat(chat=chat, tokenizer=tokenizer) for chat in chats
+        ]
+        fitting_chats = tuple(
+            chat
+            for chat in tokenized_chats
+            if len(chat.input_ids) <= maximum_token_count
+        )
+        left_out_count = len(tokenized_chats) - len(fitting_chats)
+        if left_out_count:
+            logging.getLogger(__name__).warning(
+                "Left out %s of %s chats, which are longer than %s tokens.",
+                left_out_count,
+                len(tokenized_chats),
+                maximum_token_count,
+            )
+        return cls(chats=fitting_chats, left_out_count=left_out_count)
+
+
+# %% plan turns
 @dataclass(frozen=True, kw_only=True)
 class PlanTurnTask(JsonLineRecord):
     """

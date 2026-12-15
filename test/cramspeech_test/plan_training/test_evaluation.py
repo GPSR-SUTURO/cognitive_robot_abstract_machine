@@ -5,9 +5,12 @@ questions.
 
 from __future__ import annotations
 
+import json
+from collections import Counter
 from dataclasses import replace
 
 import pytest
+from cramspeech.plan_dataset.command_binder import DrawnInstruction
 from cramspeech.plan_dataset.commands import (
     CommandCatalog,
 )
@@ -23,16 +26,25 @@ from cramspeech.plan_dataset.simulation import (
     FailureKind,
 )
 from cramspeech.plan_training.evaluation import (
+    EvaluationSummary,
+    FailedEpisode,
     GeneralQuestion,
     GeneralQuestionSuite,
+    GoalSuccessBreakdown,
+    GoalSuccessCount,
     InteractiveEpisodeEvaluator,
 )
 from cramspeech.plan_training.scoring import (
+    ConversationScorer,
+    EpisodeEvaluation,
+    PlanOutcome,
     PlanRewardScorer,
 )
+from cramspeech.planning_core.plan_language import InstructionPlan
 from cramspeech.planning_core.world import (
     WorldGraph,
 )
+from krrood.adapters.json_serializer import from_json, to_json
 
 from ..dataset.planner_stand_ins import (
     AnswererRepeatingAnswers,
@@ -110,6 +122,121 @@ def test_plan_naming_a_location_no_answer_showed_fails(
     assert isinstance(evaluation.report, FailedStep)
     assert evaluation.report.failure is FailureKind.UNREVEALED_ENTITY
     assert evaluation.reward == PlanRewardScorer().unrevealed_reward
+
+
+# %% failure report
+@pytest.fixture
+def evaluations(episodes: list[TaskBundle]) -> list[EpisodeEvaluation]:
+    """
+    :return: The first episode planned by the oracle, the second by nobody.
+    """
+    reached, failed = episodes
+    scorer = ConversationScorer()
+    return [
+        scorer.score_conversation(episode=reached, conversation=reached.conversation),
+        scorer.score_conversation(
+            episode=failed,
+            conversation=PlannerWritingNothing().plan_instruction(
+                instruction=failed.drawn_instruction.sentence,
+                snapshot=failed.drawn_instruction.state.to_believed_snapshot(
+                    world_graph=failed.world_graph
+                ),
+            ),
+        ),
+    ]
+
+
+def test_plan_that_runs_past_the_goal_misses_it(episodes: list[TaskBundle]) -> None:
+    """
+    A plan that only goes to the operator runs but does nothing that was asked for.
+    """
+    episode = episodes[0]
+    conversation = replace(
+        episode.conversation,
+        plan_turn=replace(
+            episode.conversation.plan_turn,
+            plan=InstructionPlan.from_python_text(text='navigate(person="operator")'),
+        ),
+    )
+
+    evaluation = ConversationScorer().score_conversation(
+        episode=episode, conversation=conversation
+    )
+
+    assert evaluation.outcome is PlanOutcome.GOAL_MISSED
+
+
+def test_breakdown_counts_an_episode_in_each_of_its_groups(
+    evaluations: list[EpisodeEvaluation], catalog: CommandCatalog
+) -> None:
+    """
+    Each group holds its episodes and how many of them reach every goal, and an episode
+    counts once for a family, however many commands it has of it.
+    """
+
+    def count_groups(groups_by_episode: list[set]) -> dict:
+        """
+        :param groups_by_episode: The groups of the reached and of the failed episode.
+        :return: The counts of each group.
+        """
+        reached_groups, failed_groups = groups_by_episode
+        episode_counts = Counter([*reached_groups, *failed_groups])
+        return {
+            group: GoalSuccessCount(
+                reached_count=int(group in reached_groups), episode_count=episode_count
+            )
+            for group, episode_count in episode_counts.items()
+        }
+
+    instructions: list[DrawnInstruction] = [
+        evaluation.episode.drawn_instruction for evaluation in evaluations
+    ]
+
+    breakdown = GoalSuccessBreakdown.from_evaluations(
+        evaluations=evaluations, catalog=catalog
+    )
+
+    assert breakdown == GoalSuccessBreakdown(
+        by_command_family=count_groups(
+            [
+                {catalog.family_by_path[path] for path in instruction.command_paths}
+                for instruction in instructions
+            ]
+        ),
+        by_situation=count_groups(
+            [{instruction.situation_kind} for instruction in instructions]
+        ),
+        by_command_count=count_groups(
+            [{len(instruction.goal.commands)} for instruction in instructions]
+        ),
+    )
+
+
+def test_summary_lists_the_failed_episode_and_reads_back(
+    evaluations: list[EpisodeEvaluation],
+) -> None:
+    """
+    Only the failed episode is listed, with the plan that was expected, and its report
+    survives JSON.
+    """
+    summary = EvaluationSummary(episode_evaluations=tuple(evaluations))
+    failed_instruction = evaluations[1].episode.drawn_instruction
+
+    assert summary.outcome_counts == {
+        PlanOutcome.GOAL_REACHED: 1,
+        PlanOutcome.UNREADABLE: 1,
+    }
+    [failed_episode] = summary.failed_episodes
+    assert failed_episode == FailedEpisode(
+        instruction=failed_instruction.sentence,
+        robot_location=failed_instruction.state.robot_location,
+        situation=failed_instruction.situation_kind,
+        outcome=PlanOutcome.UNREADABLE,
+        queries=(),
+        plan_text=evaluations[1].conversation.error_message(),
+        expected_plan_text=failed_instruction.plan.to_python_text(),
+    )
+    assert from_json(json.loads(json.dumps(to_json(failed_episode)))) == failed_episode
 
 
 # %% general questions

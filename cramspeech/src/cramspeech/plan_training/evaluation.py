@@ -10,7 +10,7 @@ import logging
 import re
 import sys
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -19,24 +19,200 @@ from statistics import fmean
 import yaml
 from krrood.adapters.json_serializer import to_json
 from krrood.patterns.path_enumeration import PathEnumeration
-from typing_extensions import Sequence
+from typing_extensions import Callable, Self, Sequence, TypeVar
 
 from cramspeech.inference.plan_model import PlanModel
+from cramspeech.plan_dataset.command_binder import DrawnInstruction
+from cramspeech.plan_dataset.commands import CommandCatalog, CommandFamily
 from cramspeech.plan_dataset.dataset import (
     DatasetFileName,
     DatasetSplit,
     TaskBundle,
 )
+from cramspeech.plan_dataset.simulation import FailureKind, SituationKind
 from cramspeech.plan_training.command_line import CommandLineSettings
+from cramspeech.plan_training.exceptions import TooFewEpisodes
 from cramspeech.plan_training.scoring import (
     ConversationScorer,
     EpisodeEvaluation,
+    PlanOutcome,
 )
 from cramspeech.planning_core.conversation import (
     InstructionPlanner,
     PlanningConversation,
     QuestionAnswerer,
 )
+
+
+# %% breakdown
+GroupType = TypeVar("GroupType", CommandFamily, SituationKind, int)
+
+
+@dataclass(frozen=True, kw_only=True)
+class GoalSuccessCount:
+    """
+    How many episodes of a group ended with every goal reached.
+    """
+
+    reached_count: int
+    """
+    The episodes whose plan reaches every goal.
+    """
+
+    episode_count: int
+    """
+    All episodes of the group.
+    """
+
+    @classmethod
+    def from_evaluations(cls, *, evaluations: Sequence[EpisodeEvaluation]) -> Self:
+        """
+        :param evaluations: How the episodes of the group turned out.
+        :return: The counts of the group.
+        """
+        return cls(
+            reached_count=sum(evaluation.is_goal_reached for evaluation in evaluations),
+            episode_count=len(evaluations),
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class GoalSuccessBreakdown:
+    """
+    Which kinds of episodes a planner is good at and which not.
+    """
+
+    by_command_family: dict[CommandFamily, GoalSuccessCount]
+    """
+    The episodes with a command of each family, so an episode can count for several.
+    """
+
+    by_situation: dict[SituationKind, GoalSuccessCount]
+    """
+    The episodes of each situation.
+    """
+
+    by_command_count: dict[int, GoalSuccessCount]
+    """
+    The episodes with each number of commands.
+    """
+
+    @classmethod
+    def from_evaluations(
+        cls, *, evaluations: Sequence[EpisodeEvaluation], catalog: CommandCatalog
+    ) -> Self:
+        """
+        :param evaluations: How the episodes turned out.
+        :param catalog: The commands the instructions are made of.
+        :return: The counts of every group that has an episode.
+        """
+        return cls(
+            by_command_family=cls.count_by_group(
+                evaluations=evaluations,
+                find_groups=lambda instruction: {
+                    catalog.family_by_path[path] for path in instruction.command_paths
+                },
+            ),
+            by_situation=cls.count_by_group(
+                evaluations=evaluations,
+                find_groups=lambda instruction: {instruction.situation_kind},
+            ),
+            by_command_count=cls.count_by_group(
+                evaluations=evaluations,
+                find_groups=lambda instruction: {len(instruction.goal.commands)},
+            ),
+        )
+
+    @staticmethod
+    def count_by_group(
+        *,
+        evaluations: Sequence[EpisodeEvaluation],
+        find_groups: Callable[[DrawnInstruction], set[GroupType]],
+    ) -> dict[GroupType, GoalSuccessCount]:
+        """
+        :param evaluations: How the episodes turned out.
+        :param find_groups: Gives the groups an instruction belongs to.
+        :return: The counts of each group, in the order of the groups.
+        """
+        evaluations_by_group: defaultdict[GroupType, list[EpisodeEvaluation]] = (
+            defaultdict(list)
+        )
+        for evaluation in evaluations:
+            for group in find_groups(evaluation.episode.drawn_instruction):
+                evaluations_by_group[group].append(evaluation)
+        return {
+            group: GoalSuccessCount.from_evaluations(
+                evaluations=evaluations_by_group[group]
+            )
+            for group in sorted(evaluations_by_group)
+        }
+
+
+@dataclass(frozen=True, kw_only=True)
+class FailedEpisode:
+    """
+    An episode whose goal the planner did not reach, for a person to read.
+    """
+
+    instruction: str
+    """
+    What the operator said.
+    """
+
+    robot_location: str
+    """
+    Where the robot stood.
+    """
+
+    situation: SituationKind
+    """
+    How the map differed from the truth.
+    """
+
+    outcome: PlanOutcome | FailureKind
+    """
+    What went wrong.
+    """
+
+    queries: tuple[str, ...]
+    """
+    What the planner asked, in order.
+    """
+
+    plan_text: str
+    """
+    The plan the planner wrote, or why it wrote none.
+    """
+
+    expected_plan_text: str
+    """
+    The shortest plan that reaches the goal.
+    """
+
+    @classmethod
+    def from_evaluation(cls, *, evaluation: EpisodeEvaluation) -> Self:
+        """
+        :param evaluation: How an episode turned out.
+        :return: The episode with what the planner did.
+        """
+        drawn_instruction = evaluation.episode.drawn_instruction
+        conversation = evaluation.conversation
+        wrote_plan = isinstance(conversation, PlanningConversation)
+        return cls(
+            instruction=drawn_instruction.sentence,
+            robot_location=drawn_instruction.state.robot_location,
+            situation=drawn_instruction.situation_kind,
+            outcome=evaluation.outcome,
+            queries=(
+                tuple(query.eql for query in conversation.queries) if wrote_plan else ()
+            ),
+            plan_text=(
+                conversation.plan_turn.plan.to_python_text()
+                if wrote_plan
+                else conversation.error_message()
+            ),
+            expected_plan_text=drawn_instruction.plan.to_python_text(),
+        )
 
 
 # %% episodes
@@ -73,6 +249,28 @@ class EvaluationSummary:
         The queries of an episode on average.
         """
         return fmean(evaluation.query_count for evaluation in self.episode_evaluations)
+
+    @property
+    def outcome_counts(self) -> dict[PlanOutcome | FailureKind, int]:
+        """
+        How many plans turned out in each way, the most frequent first.
+        """
+        return dict(
+            Counter(
+                evaluation.outcome for evaluation in self.episode_evaluations
+            ).most_common()
+        )
+
+    @property
+    def failed_episodes(self) -> tuple[FailedEpisode, ...]:
+        """
+        Every episode whose plan misses a goal, in the order of the episodes.
+        """
+        return tuple(
+            FailedEpisode.from_evaluation(evaluation=evaluation)
+            for evaluation in self.episode_evaluations
+            if not evaluation.is_goal_reached
+        )
 
 
 @dataclass(kw_only=True)
@@ -252,9 +450,19 @@ class ModelEvaluationResult:
     The tokens of a finished conversation on average.
     """
 
-    report_counts: dict[str, int]
+    outcome_counts: dict[PlanOutcome | FailureKind, int]
     """
-    How many plans ended with each kind of verification report, by its class name.
+    How many plans turned out in each way, the most frequent first.
+    """
+
+    goal_success_breakdown: GoalSuccessBreakdown
+    """
+    Which kinds of episodes the model is good at and which not.
+    """
+
+    failed_episodes: tuple[FailedEpisode, ...]
+    """
+    Every episode whose plan misses a goal.
     """
 
     seconds_per_episode: float
@@ -294,6 +502,12 @@ class EvaluationCommandLine(CommandLineSettings):
     The split whose episodes the model plans.
     """
 
+    episode_count: int | None = None
+    """
+    How many episodes of :attr:`split`, the first ones, the model plans, or none for
+    all of them.
+    """
+
     @classmethod
     def run(cls) -> None:
         """
@@ -317,12 +531,18 @@ class EvaluationCommandLine(CommandLineSettings):
     def evaluate_model(self) -> ModelEvaluationResult:
         """
         :return: How the model did on the split and on :class:`GeneralQuestionSuite`.
+        :raises TooFewEpisodes: If the split holds fewer episodes than asked for.
         """
         plan_model = PlanModel(model_path=self.model_path)
         episodes = TaskBundle.read_json_lines(
             path=self.dataset_directory
             / f"{self.split}{DatasetFileName.EPISODE_SUFFIX}"
         )
+        if self.episode_count is not None and len(episodes) < self.episode_count:
+            raise TooFewEpisodes(
+                needed_count=self.episode_count, available_count=len(episodes)
+            )
+        episodes = episodes[: self.episode_count]
         started_at = time.monotonic()
         summary = InteractiveEpisodeEvaluator(planner=plan_model).evaluate_episodes(
             episodes=episodes
@@ -347,12 +567,12 @@ class EvaluationCommandLine(CommandLineSettings):
             mean_reward=summary.mean_reward,
             mean_query_count=summary.mean_query_count,
             mean_token_count=fmean(token_counts) if token_counts else 0.0,
-            report_counts=dict(
-                Counter(
-                    type(evaluation.report).__name__
-                    for evaluation in summary.episode_evaluations
-                )
+            outcome_counts=summary.outcome_counts,
+            goal_success_breakdown=GoalSuccessBreakdown.from_evaluations(
+                evaluations=summary.episode_evaluations,
+                catalog=CommandCatalog.from_resource(),
             ),
+            failed_episodes=summary.failed_episodes,
             seconds_per_episode=planning_seconds / len(episodes),
             general_question_share=GeneralQuestionSuite.from_resource().measure_correct_share(
                 answerer=plan_model

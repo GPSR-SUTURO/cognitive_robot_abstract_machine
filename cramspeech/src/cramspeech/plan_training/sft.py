@@ -9,6 +9,9 @@ of its own, as ``cramspeech/README.md`` describes::
 
 from __future__ import annotations
 
+# Unsloth changes the other training libraries, so it has to be imported before them.
+from unsloth import FastLanguageModel
+
 import json
 import logging
 import os
@@ -26,12 +29,14 @@ from peft import PeftModel
 from transformers import PreTrainedTokenizerBase
 from transformers.trainer_utils import IntervalStrategy, SaveStrategy, SchedulerType
 from trl import SFTConfig, SFTTrainer
-from typing_extensions import Sequence
-from unsloth import FastLanguageModel
 
 from cramspeech.plan_training.command_line import CommandLineSettings
 from cramspeech.plan_training.exceptions import RunDirectoryExists
-from cramspeech.plan_training.training_chats import TrainingChat
+from cramspeech.plan_training.graphics_card import GraphicsCard
+from cramspeech.plan_training.training_chats import (
+    TokenizedChatSelection,
+    TrainingChat,
+)
 
 
 # %% settings
@@ -137,7 +142,7 @@ class FineTuningConfiguration(CommandLineSettings):
 
     maximum_sequence_length: int = 2048
     """
-    The most tokens of one chat.
+    The most tokens of one chat. A longer chat is left out.
     """
 
     lora_rank: int = 16
@@ -310,9 +315,19 @@ class FineTuningSummary:
     The settings of the run.
     """
 
+    graphics_card: GraphicsCard
+    """
+    The card the run trained on.
+    """
+
     chat_count: int
     """
     How many chats the model learned, episodes and general chats.
+    """
+
+    left_out_chat_count: int
+    """
+    How many chats, those for validation included, were too long to use.
     """
 
     step_count: int
@@ -359,6 +374,11 @@ class PlanModelFineTuning:
     The settings of the run.
     """
 
+    graphics_card: GraphicsCard
+    """
+    The card to train on.
+    """
+
     def run(self) -> FineTuningSummary:
         """
         :return: The summary the run wrote.
@@ -368,26 +388,27 @@ class PlanModelFineTuning:
         run_directory = configuration.run_directory
         if run_directory.exists():
             raise RunDirectoryExists(run_directory=run_directory)
-        chats = TrainingChat.read_json_lines(path=configuration.chat_path)
+        logging.getLogger(__name__).info("Training on %s.", self.graphics_card)
         run_directory.mkdir(parents=True)
         os.environ[EnvironmentVariable.TENSORBOARD_LOGGING_DIR] = str(
             run_directory / RunDirectoryEntry.TENSORBOARD
         )
         model, tokenizer = self.load_model()
+        training_chats = self.tokenize_chats(
+            path=configuration.chat_path, tokenizer=tokenizer
+        )
+        validation_chats = (
+            None
+            if configuration.validation_chat_path is None
+            else self.tokenize_chats(
+                path=configuration.validation_chat_path, tokenizer=tokenizer
+            )
+        )
         trainer = self.build_trainer(
             model=model,
             tokenizer=tokenizer,
-            dataset=self.tokenize_chats(chats=chats, tokenizer=tokenizer),
-            validation_dataset=(
-                None
-                if configuration.validation_chat_path is None
-                else self.tokenize_chats(
-                    chats=TrainingChat.read_json_lines(
-                        path=configuration.validation_chat_path
-                    ),
-                    tokenizer=tokenizer,
-                )
-            ),
+            training_chats=training_chats,
+            validation_chats=validation_chats,
         )
         started_at = time.monotonic()
         trainer.train()
@@ -396,7 +417,10 @@ class PlanModelFineTuning:
         tokenizer.save_pretrained(run_directory / RunDirectoryEntry.LORA_ADAPTER)
         summary = FineTuningSummary(
             configuration=configuration,
-            chat_count=len(chats),
+            graphics_card=self.graphics_card,
+            chat_count=len(training_chats.chats),
+            left_out_chat_count=training_chats.left_out_count
+            + (0 if validation_chats is None else validation_chats.left_out_count),
             step_count=trainer.state.global_step,
             seconds_per_step=training_seconds / trainer.state.global_step,
             peak_gpu_memory_gigabytes=torch.cuda.max_memory_allocated() / 2**30,
@@ -451,29 +475,31 @@ class PlanModelFineTuning:
         *,
         model: PeftModel,
         tokenizer: PreTrainedTokenizerBase,
-        dataset: Dataset,
-        validation_dataset: Dataset | None,
+        training_chats: TokenizedChatSelection,
+        validation_chats: TokenizedChatSelection | None,
     ) -> SFTTrainer:
         """
         :param model: The model to train.
         :param tokenizer: Its tokenizer.
-        :param dataset: The tokens of the chats with the mask of the learned tokens.
-        :param validation_dataset: The tokens of the validation chats, in the same form.
+        :param training_chats: The chats to learn.
+        :param validation_chats: The chats to measure the validation loss on.
         :return: A trainer that learns only the masked tokens for a fixed number of
             steps and, given validation chats, ends with the adapter of their lowest
             loss.
         """
         configuration = self.configuration
         validation_interval = (
-            IntervalStrategy.NO
-            if validation_dataset is None
-            else IntervalStrategy.STEPS
+            IntervalStrategy.NO if validation_chats is None else IntervalStrategy.STEPS
         )
         return SFTTrainer(
             model=model,
             processing_class=tokenizer,
-            train_dataset=dataset,
-            eval_dataset=validation_dataset,
+            train_dataset=self.build_dataset(selection=training_chats),
+            eval_dataset=(
+                None
+                if validation_chats is None
+                else self.build_dataset(selection=validation_chats)
+            ),
             args=SFTConfig(
                 output_dir=str(
                     configuration.run_directory / RunDirectoryEntry.CHECKPOINTS
@@ -487,14 +513,13 @@ class PlanModelFineTuning:
                 warmup_steps=configuration.warmup_share,
                 weight_decay=configuration.weight_decay,
                 optim=configuration.optimizer.value,
-                # Padding-free batches crash the backward pass of Qwen2.5 on ROCm.
-                padding_free=False,
+                padding_free=self.graphics_card.padding_free_batching,
                 eval_strategy=validation_interval,
                 eval_steps=configuration.validation_interval_steps,
                 per_device_eval_batch_size=configuration.training_batch_size,
                 save_strategy=SaveStrategy(validation_interval.value),
                 save_steps=configuration.validation_interval_steps,
-                load_best_model_at_end=validation_dataset is not None,
+                load_best_model_at_end=validation_chats is not None,
                 metric_for_best_model=TrainerLogKey.VALIDATION_LOSS.value,
                 greater_is_better=False,
                 logging_steps=configuration.logging_interval_steps,
@@ -504,34 +529,34 @@ class PlanModelFineTuning:
             ),
         )
 
-    @staticmethod
     def tokenize_chats(
-        *, chats: Sequence[TrainingChat], tokenizer: PreTrainedTokenizerBase
-    ) -> Dataset:
+        self, *, path: Path, tokenizer: PreTrainedTokenizerBase
+    ) -> TokenizedChatSelection:
         """
-        :param chats: The chats to learn.
+        :param path: A file of chats.
         :param tokenizer: The tokenizer of the model.
-        :return: The tokens of each chat, with no token added, and a mask that marks a
-            token learned if it begins inside a learned part.
+        :return: The chats of the file that fit into the model.
         """
-        input_ids, assistant_masks = [], []
-        for chat in chats:
-            learned_characters = [
-                part.is_learned for part in chat.parts for _ in part.text
-            ]
-            encoding = tokenizer(
-                "".join(part.text for part in chat.parts),
-                add_special_tokens=False,
-                return_offsets_mapping=True,
-            )
-            input_ids.append(encoding.input_ids)
-            assistant_masks.append(
-                [int(learned_characters[start]) for start, _ in encoding.offset_mapping]
-            )
+        return TokenizedChatSelection.from_chats(
+            chats=TrainingChat.read_json_lines(path=path),
+            tokenizer=tokenizer,
+            maximum_token_count=self.configuration.maximum_sequence_length,
+        )
+
+    @staticmethod
+    def build_dataset(*, selection: TokenizedChatSelection) -> Dataset:
+        """
+        :param selection: The chats of a dataset.
+        :return: The dataset as the trainer reads it.
+        """
         return Dataset.from_dict(
             {
-                DatasetColumn.INPUT_IDS.value: input_ids,
-                DatasetColumn.ASSISTANT_MASKS.value: assistant_masks,
+                DatasetColumn.INPUT_IDS.value: [
+                    chat.input_ids for chat in selection.chats
+                ],
+                DatasetColumn.ASSISTANT_MASKS.value: [
+                    chat.assistant_mask for chat in selection.chats
+                ],
             }
         )
 
@@ -539,7 +564,8 @@ class PlanModelFineTuning:
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     finished_summary = PlanModelFineTuning(
-        configuration=FineTuningConfiguration.from_command_line(arguments=sys.argv[1:])
+        configuration=FineTuningConfiguration.from_command_line(arguments=sys.argv[1:]),
+        graphics_card=GraphicsCard.detect(),
     ).run()
     logging.getLogger(__name__).info(
         "Finished: %s", json.dumps(to_json(finished_summary), indent=2)

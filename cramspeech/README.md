@@ -142,21 +142,64 @@ print(GeneralQuestionSuite.from_resource().measure_correct_share(answerer=plan_m
 
 ## Training
 
-Fine-tuning takes three steps. The first two run in the workspace environment, the last in an
-environment with [Unsloth](https://github.com/unslothai/unsloth):
+Fine-tuning takes three steps. The first two run in the workspace environment and write the files
+the third one needs:
 
 ```bash
-# 1. The unchanged base model asks and answers general questions, 150 by default.
-gpsr-general-chat --model-path qwen2.5-3b-instruct-q4_k_m.gguf --output-path general_chats.jsonl
+mkdir -p ~/gpsr_training
 
-# 2. The oracle conversations of the first 500 training episodes plus 15% general chats.
-gpsr-training-chats --dataset-directory data/gpsr_planner_dataset \
-    --general-chat-path general_chats.jsonl --output-path chats.jsonl
+# 1. The unchanged base model asks and answers general questions.
+gpsr-general-chat --model-path qwen2.5-3b-instruct-q4_k_m.gguf --chat-count 800 \
+    --output-path ~/gpsr_training/general_chats.jsonl
 
-# 3. QLoRA for 200 steps, then GGUF.
-export PYTHONPATH=$PWD/krrood/krrood-core/src:$PWD/krrood/krrood-eql/src:$PWD/krrood/krrood-serialization/src:$PWD/krrood/krrood-rustworkx-utils/src:$PWD/cramspeech/src
-HIP_VISIBLE_DEVICES=0 ~/.envs/unsloth/bin/python -m cramspeech.plan_training.sft \
-    --chat-path chats.jsonl --run-directory runs/compact_room_lines
+# 2. The oracle conversations of 4500 training episodes plus 15% general chats, and the
+#    conversations of the validation split.
+gpsr-training-chats --dataset-directory data/gpsr_planner_dataset --episode-count 4500 \
+    --general-chat-path ~/gpsr_training/general_chats.jsonl \
+    --output-path ~/gpsr_training/chats.jsonl
+gpsr-training-chats --dataset-directory data/gpsr_planner_dataset --split validation \
+    --episode-count 400 --general-chat-share 0 \
+    --general-chat-path ~/gpsr_training/general_chats.jsonl \
+    --output-path ~/gpsr_training/validation_chats.jsonl
+```
+
+The third step can run on another computer. It needs this repository, the two files of chats,
+[uv](https://docs.astral.sh/uv), a graphics card of NVIDIA or AMD with a working driver, and
+about 40 GB of free disk space:
+
+```bash
+# 3. Once, from the repository root: uv finds the NVIDIA card and installs the PyTorch for it.
+uv venv --python 3.12 --seed ~/gpsr_training/environment
+source ~/gpsr_training/environment/bin/activate
+uv pip install --torch-backend auto -r cramspeech/training_requirements.in
+uv pip install --no-deps -e cramspeech
+
+# 4. QLoRA for 1320 steps, which is about two passes over the chats, then GGUF.
+cd ~/gpsr_training
+source environment/bin/activate
+python -m cramspeech.plan_training.sft \
+    --chat-path chats.jsonl --validation-chat-path validation_chats.jsonl \
+    --maximum-step-count 1320 --validation-interval-steps 100 --run-directory first_run
+```
+
+- For an AMD card, install with `--torch-backend rocm7.2` and
+  `--override <(printf "%s\n" "triton; sys_platform == 'never'" "xformers; sys_platform == 'never'")`,
+  since those two packages only work with CUDA.
+- The run detects the graphics card. On NVIDIA, Unsloth chooses the fastest way to batch the
+  chats. On AMD, batches are padded, since the other way crashes on ROCm.
+- Add `--maximum-step-count 20 --run-directory trial_run` for a trial run of a few minutes.
+- If the card runs out of memory, use `--training-batch-size 2 --gradient-accumulation-steps 4`,
+  which learns the same number of chats per step.
+- A chat longer than `--maximum-sequence-length` is left out, never cut. The log and
+  `summary.json` say how many were.
+
+Measure the model in the workspace environment. The result counts why plans fail and how often
+each kind of episode succeeds, and lists every failed episode with the expected plan:
+
+```bash
+gpsr-evaluate --dataset-directory data/gpsr_planner_dataset --split validation \
+    --model-path first_run/merged_model_gguf/Qwen2.5-3B-Instruct.Q4_K_M.gguf \
+    --output-path evaluation.json
 ```
 
 Reinforcement learning then improves the fine-tuned model with Dr. GRPO. In `conversation`
@@ -165,31 +208,27 @@ answers. Each conversation is rewarded by running its plan on the truth of the w
 `gpsr-evaluate` does. Only the tokens the model wrote are learned:
 
 ```bash
-# 4. Dr. GRPO for 200 steps on training episodes 500 to 1499, from the fine-tuned adapter.
-export PYTHONPATH=$PYTHONPATH:$PWD/krrood/krrood-ontomatic/src:$PWD/krrood/krrood-code-generation/src
-HIP_VISIBLE_DEVICES=0 ~/.envs/unsloth/bin/python -m cramspeech.plan_training.rl conversation \
-    --dataset-directory data/gpsr_planner_dataset \
-    --adapter-directory runs/compact_room_lines/lora_adapter --run-directory runs/grpo
+# 5. Dr. GRPO for 200 steps on training episodes 4500 to 5499, from the fine-tuned adapter.
+python -m cramspeech.plan_training.rl conversation \
+    --dataset-directory gpsr_planner_dataset --first-episode 4500 --episode-count 1000 \
+    --adapter-directory first_run/lora_adapter --run-directory grpo
 ```
 
 - `plan_turn` mode instead reinforces only the plan after the queries and answers of the
   oracle, from the file `gpsr-plan-turn-tasks` writes. It teaches the model to stop asking, so
   `conversation` is the mode to use.
-- The world query tool needs `rdflib` and `inflection` in the Unsloth environment.
 - Models trained on the former world query tool, with its arguments `query` and `location` and
   its `--query-signature` and `--response-format` flags, have to be fine-tuned again.
 - The model learns only the assistant turns: the instruction, the tool answers and the general
   questions are masked out of the loss.
-- To see whether the model learns the chats by heart, write chats of the validation split with
-  `gpsr-training-chats --split validation --general-chat-share 0` and pass them to the
-  fine-tuning as `--validation-chat-path`. The run then measures their loss every 50 steps and
-  keeps the adapter of the lowest one.
+- With `--validation-chat-path`, the run measures the loss on chats it never learns and keeps the
+  adapter of the lowest one.
 - `--help` lists every setting. The run writes `lora_adapter/`, `tensorboard/`, `summary.json`
   and the GGUF file in `merged_model_gguf/`. The run directory must not exist yet.
 - Unsloth is not part of the CRAM workspace, because it pins older versions of `transformers`
-  and `huggingface-hub`. Its environment needs Unsloth, TRL, PEFT, `datasets`, PyTorch,
-  TensorBoard, and `inflect`, `lemminflect`, `ordered-set` and `rustworkx` for the plan dataset.
-- On an AMD graphics card, `HIP_VISIBLE_DEVICES` selects the card ROCm trains on.
+  and `huggingface-hub`.
+- If the processor has an AMD graphics chip of its own, set `HIP_VISIBLE_DEVICES=0` so that ROCm
+  trains on the graphics card alone.
 
 ## Setup
 

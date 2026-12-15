@@ -61,6 +61,28 @@ class TooFewEpisodes(DataclassException):
         return "Ask for fewer episodes or export a larger training split."
 
 
+# %% graphics card
+@dataclass(kw_only=True)
+class NoGraphicsCard(DataclassException):
+    """
+    Raised when a training run finds no graphics card it can use.
+    """
+
+    pytorch_version: str
+    """
+    The installed version of PyTorch, whose suffix names the cards it was built for.
+    """
+
+    def error_message(self) -> str:
+        return f"PyTorch {self.pytorch_version} reaches no graphics card."
+
+    def suggest_correction(self) -> str:
+        return (
+            "Check that the driver of the card works (nvidia-smi or rocminfo) and that "
+            "PyTorch was built for it: +cu for NVIDIA, +rocm for AMD."
+        )
+
+
 # %% run directory
 @dataclass(kw_only=True)
 class RunDirectoryExists(DataclassException):

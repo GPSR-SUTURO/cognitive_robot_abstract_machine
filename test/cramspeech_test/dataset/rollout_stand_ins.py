@@ -54,3 +54,36 @@ class GeneratorWritingTurns(TurnGenerator):
             )
             for _ in token_prefixes
         ]
+
+
+# %% Training chats
+@dataclass(frozen=True, kw_only=True)
+class CharacterEncoding:
+    """
+    The tokens of a text with their place in it, named as Hugging Face names them.
+    """
+
+    input_ids: list[int]
+    """
+    One token per character.
+    """
+
+    offset_mapping: list[tuple[int, int]]
+    """
+    Where the character of each token begins and ends.
+    """
+
+
+@dataclass(kw_only=True)
+class CharacterOffsetTokenizer:
+    """
+    Takes each character as one token, called as a Hugging Face tokenizer is.
+    """
+
+    def __call__(
+        self, text: str, *, add_special_tokens: bool, return_offsets_mapping: bool
+    ) -> CharacterEncoding:
+        return CharacterEncoding(
+            input_ids=[ord(character) for character in text],
+            offset_mapping=[(start, start + 1) for start in range(len(text))],
+        )

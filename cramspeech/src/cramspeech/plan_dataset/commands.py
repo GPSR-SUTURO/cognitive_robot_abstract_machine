@@ -1861,3 +1861,14 @@ class CommandCatalog:
             CommandFamily.EGPSR: self.egpsr_paths,
             CommandFamily.HOUSEHOLD: self.household_paths,
         }
+
+    @cached_property
+    def family_by_path(self) -> dict[tuple[str, ...], CommandFamily]:
+        """
+        The family of every complete path.
+        """
+        return {
+            path: family
+            for family, paths in self.paths_by_family.items()
+            for path in paths
+        }

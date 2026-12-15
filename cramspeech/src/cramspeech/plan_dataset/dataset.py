@@ -467,11 +467,6 @@ class SplitSummary:
         :param catalog: The commands the instructions are made of.
         :return: The counts over the episodes.
         """
-        family_by_path = {
-            path: family
-            for family, paths in catalog.paths_by_family.items()
-            for path in paths
-        }
         return cls(
             episode_count=len(episodes),
             file_digest=file_digest,
@@ -480,7 +475,7 @@ class SplitSummary:
             ),
             command_family_counts=dict(
                 Counter(
-                    family_by_path[path]
+                    catalog.family_by_path[path]
                     for episode in episodes
                     for path in episode.drawn_instruction.command_paths
                 )

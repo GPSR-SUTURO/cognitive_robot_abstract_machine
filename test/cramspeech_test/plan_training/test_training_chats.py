@@ -28,6 +28,8 @@ from cramspeech.plan_training.training_chats import (
     GeneralChat,
     PlanTurnReward,
     PlanTurnTask,
+    TokenizedChat,
+    TokenizedChatSelection,
     TrainingChat,
     TrainingChatCommandLine,
     TrainingChatMix,
@@ -37,6 +39,8 @@ from cramspeech.planning_core.conversation import (
     MultiTurnChatFormatter,
 )
 from cramspeech.planning_core.world import WorldGraph
+
+from ..dataset.rollout_stand_ins import CharacterOffsetTokenizer
 
 
 # %% mix
@@ -58,6 +62,18 @@ def general_chats() -> list[GeneralChat]:
     return [
         GeneralChat(question="What is the capital of France?", answer="Paris."),
         GeneralChat(question="How many legs does a spider have?", answer="Eight."),
+    ]
+
+
+def render_general_chats(*, chats: list[GeneralChat]) -> list[TrainingChat]:
+    """
+    :param chats: General chats.
+    :return: The chats as the model is trained on them.
+    """
+    formatter = MultiTurnChatFormatter()
+    return [
+        TrainingChat(parts=tuple(formatter.render_parts(messages=chat.messages)))
+        for chat in chats
     ]
 
 
@@ -172,6 +188,46 @@ def test_mix_short_of_general_chats_raises(
 
     with pytest.raises(TooFewGeneralChats):
         mix.render_chats()
+
+
+# %% tokens
+def test_only_the_tokens_of_learned_parts_are_learned(
+    general_chats: list[GeneralChat],
+) -> None:
+    """
+    The model learns the tokens of the answer and of the end of its message.
+    """
+    [chat] = render_general_chats(chats=general_chats[:1])
+    tokenizer = CharacterOffsetTokenizer()
+
+    tokenized_chat = TokenizedChat.from_chat(chat=chat, tokenizer=tokenizer)
+
+    assert tokenized_chat == TokenizedChat(
+        input_ids=[ord(character) for part in chat.parts for character in part.text],
+        assistant_mask=[int(part.is_learned) for part in chat.parts for _ in part.text],
+    )
+
+
+def test_chat_over_the_maximum_length_is_left_out_whole(
+    general_chats: list[GeneralChat],
+) -> None:
+    """
+    A chat one token too long is counted and left out, not cut, and the other stays.
+    """
+    chats = render_general_chats(chats=general_chats)
+    tokenizer = CharacterOffsetTokenizer()
+    tokenized_chats = [
+        TokenizedChat.from_chat(chat=chat, tokenizer=tokenizer) for chat in chats
+    ]
+    [shorter, longer] = sorted(tokenized_chats, key=lambda chat: len(chat.input_ids))
+
+    selection = TokenizedChatSelection.from_chats(
+        chats=chats,
+        tokenizer=tokenizer,
+        maximum_token_count=len(longer.input_ids) - 1,
+    )
+
+    assert selection == TokenizedChatSelection(chats=(shorter,), left_out_count=1)
 
 
 # %% plan turns

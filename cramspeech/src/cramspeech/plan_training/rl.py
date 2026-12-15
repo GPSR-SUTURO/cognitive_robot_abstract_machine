@@ -9,6 +9,9 @@ conversations with its own queries. It needs Unsloth like :mod:`sft`::
 
 from __future__ import annotations
 
+# Unsloth changes the other training libraries, so it has to be imported before them.
+from unsloth import FastLanguageModel
+
 import json
 import logging
 import os
@@ -28,7 +31,6 @@ from transformers import PreTrainedTokenizerBase
 from transformers.trainer_utils import SaveStrategy, SchedulerType
 from trl import GRPOConfig, GRPOTrainer
 from typing_extensions import Any, Callable, Sequence
-from unsloth import FastLanguageModel
 
 from cramspeech.plan_dataset.dataset import (
     DatasetFileName,

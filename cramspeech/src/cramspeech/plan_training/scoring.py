@@ -6,6 +6,7 @@ the world.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 from krrood.patterns.classproperty import classproperty
 
@@ -137,10 +138,41 @@ class PlanRewardScorer:
 
 
 # %% conversation scoring
+class PlanOutcome(StrEnum):
+    """
+    How a plan turned out, unless one of its steps could not run.
+    """
+
+    GOAL_REACHED = "goal_reached"
+    """
+    The plan reaches the goal of every command.
+    """
+
+    GOAL_MISSED = "goal_missed"
+    """
+    Every step runs, but the goal of some command is not reached.
+    """
+
+    CONTAINERS_LEFT_OPEN = "containers_left_open"
+    """
+    Every step runs, but a container stays open that nobody asked to open.
+    """
+
+    UNREADABLE = "unreadable"
+    """
+    A turn was no tool call and no plan.
+    """
+
+
 @dataclass(frozen=True, kw_only=True)
 class EpisodeEvaluation:
     """
     How the plan of a planner for one episode turned out.
+    """
+
+    episode: TaskBundle
+    """
+    The episode the planner was given.
     """
 
     report: VerificationReport
@@ -168,7 +200,23 @@ class EpisodeEvaluation:
         """
         Whether the plan reaches the goal of every command.
         """
-        return isinstance(self.report, CompletedPlan) and self.report.is_goal_reached
+        return self.outcome is PlanOutcome.GOAL_REACHED
+
+    @property
+    def outcome(self) -> PlanOutcome | FailureKind:
+        """
+        How the plan turned out, or why its first step that cannot run does not.
+        """
+        match self.report:
+            case FailedStep(failure=failure):
+                return failure
+            case UnreadablePlan():
+                return PlanOutcome.UNREADABLE
+            case ContainersLeftOpen():
+                return PlanOutcome.CONTAINERS_LEFT_OPEN
+            case CompletedPlan(is_goal_reached=True):
+                return PlanOutcome.GOAL_REACHED
+        return PlanOutcome.GOAL_MISSED
 
 
 @dataclass(kw_only=True)
@@ -201,6 +249,7 @@ class ConversationScorer:
             else len(conversation.queries)
         )
         return EpisodeEvaluation(
+            episode=episode,
             report=report,
             reward=self.reward_scorer.score_plan(
                 report=report,
