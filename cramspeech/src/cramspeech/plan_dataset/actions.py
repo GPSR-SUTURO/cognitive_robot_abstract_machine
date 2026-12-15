@@ -242,16 +242,21 @@ class ActionTransitionEngine:
     ) -> str | FailureKind:
         """
         :param state: The current moment.
-        :param words: The identifier or the searched words of an object.
-        :return: The identifier of the held object if the words name it.
+        :param words: The identifier or the words of an object.
+        :return: The identifier of the held object if the words name it. Words a search
+            bound name only what it found.
         """
         held = state.held_object_identifier
-        if held is None or (
-            words != held
-            and held not in state.discovered_identifiers.get(words.casefold(), ())
-        ):
+        if held is None:
             return FailureKind.NOT_HOLDING_OBJECT
-        return held
+        found = state.discovered_identifiers.get(words.casefold())
+        if words == held or (
+            words.casefold() in self.items_by_identifier[held].names
+            if found is None
+            else held in found
+        ):
+            return held
+        return FailureKind.NOT_HOLDING_OBJECT
 
     def resolve_person(
         self, *, state: SymbolicState, words: str

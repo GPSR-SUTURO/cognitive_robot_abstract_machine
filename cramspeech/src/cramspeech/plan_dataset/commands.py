@@ -1413,12 +1413,11 @@ class HeldObjectMeaning(Meaning):
         )
         if not options:
             return False
-        draft.slot_values[self.object_words] = binder.random_number_generator.choice(
-            options
-        ).slot_text
+        option = binder.random_number_generator.choice(options)
+        draft.slot_values[self.object_words] = option.slot_text
         draft.focus_object_identifiers = frozenset({held_identifier})
         draft.add_vocabulary(
-            vocabulary=CommandVocabulary(object_names=frozenset({held_identifier}))
+            vocabulary=CommandVocabulary(object_names=frozenset({option.words}))
         )
         return True
 

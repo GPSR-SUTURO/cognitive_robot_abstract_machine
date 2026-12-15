@@ -432,6 +432,14 @@ def test_result_is_the_real_value_only_under_the_truth(
         (
             'navigate(location="side_table_1")\n'
             'pick_up(object="apple_1")\n'
+            'navigate(location="desk_1")\n'
+            'find(object="fruit")\n'
+            'place(object="fruit", location="desk_1")',
+            FailureKind.NOT_HOLDING_OBJECT,
+        ),
+        (
+            'navigate(location="side_table_1")\n'
+            'pick_up(object="apple_1")\n'
             'place(object="apple_1", location="kitchen_1")',
             FailureKind.NOT_A_PLACE,
         ),
@@ -469,7 +477,8 @@ def test_step_that_cannot_run_names_the_reason(
     Every step but the last runs.
 
     The robot starts in the kitchen with an empty hand, and the instruction names every
-    place, person and object.
+    place, person and object. A word names the fruit a search found last, not the fruit
+    in the hand.
     """
     outcome = run_plan(
         oracle=TruthOracle(), world_graph=world_graph, state=guest_state, plan=plan

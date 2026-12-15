@@ -424,6 +424,23 @@ def test_every_household_path_binds_to_a_goal_that_its_plan_reaches(
         verified_plan(world_graph=command_world, state=state, command=command)
 
 
+def test_held_object_is_placed_by_its_word(
+    bind: Callable[..., list[BoundCommand]],
+    command_world: WorldGraph,
+    holding_state: SymbolicState,
+) -> None:
+    """
+    The plan names the held apple by its word, since no chat shows its identifier.
+    """
+    commands = bind(path=("placeHeldObj",), state=holding_state)
+    assert commands
+    for command in commands:
+        plan = verified_plan(
+            world_graph=command_world, state=holding_state, command=command
+        )
+        assert 'place(object="apple", ' in plan.to_python_text()
+
+
 def test_goal_that_already_holds_or_needs_the_hand_is_never_bound(
     bind: Callable[..., list[BoundCommand]],
     command_state: SymbolicState,
