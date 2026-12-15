@@ -39,7 +39,7 @@ from cramspeech.planning_core.plan_language import (
     PlanKeyword,
     PlanStep,
 )
-from cramspeech.planning_core.world import WorldGraph
+from cramspeech.planning_core.world import WorldSnapshot
 
 
 # %% Completions
@@ -362,21 +362,15 @@ class PlanModel(InstructionPlanner, QuestionAnswerer):
         self,
         *,
         instruction: str,
-        world_graph: WorldGraph,
-        robot_location: str,
-        open_containers: frozenset[str] = frozenset(),
+        snapshot: WorldSnapshot,
     ) -> PlanningConversation | PlanLanguageError:
-        engine = WorldQueryEngine(
-            world_graph=world_graph,
-            open_containers=open_containers,
-            revealed_location_identifiers={robot_location},
-        )
+        engine = WorldQueryEngine.from_snapshot(snapshot=snapshot)
         exchanges: tuple[QueryExchange, ...] = ()
         while True:
             turn = self.write_turn(
                 prompt=self.formatter.render_prompt(
                     instruction=instruction,
-                    robot_location=robot_location,
+                    robot_location=snapshot.robot_location,
                     exchanges=exchanges,
                 ),
                 grammar=AgentTurnGrammar(
@@ -392,7 +386,7 @@ class PlanModel(InstructionPlanner, QuestionAnswerer):
             if isinstance(turn, PlanTurn):
                 return PlanningConversation(
                     instruction=instruction,
-                    robot_location=robot_location,
+                    robot_location=snapshot.robot_location,
                     exchanges=exchanges,
                     plan_turn=turn,
                 )

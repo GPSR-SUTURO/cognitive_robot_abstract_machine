@@ -30,6 +30,7 @@ from cramspeech.planning_core.world import (
     PlaceCapability,
     RoomNode,
     WorldGraph,
+    WorldSnapshot,
 )
 
 
@@ -181,6 +182,17 @@ class EqlQuery:
         """
         return self.pattern.fullmatch(self.eql) is not None
 
+    @property
+    def variable(self) -> QueryVariable:
+        """
+        The kind of thing a well formed query asks for.
+        """
+        return next(
+            variable
+            for variable in QueryVariable
+            if self.eql.startswith(f"an(entity({variable})")
+        )
+
 
 # %% views
 @dataclass(frozen=True, kw_only=True)
@@ -298,6 +310,19 @@ class WorldQueryEngine:
     The objects that the answers so far have named.
     """
 
+    @classmethod
+    def from_snapshot(cls, *, snapshot: WorldSnapshot) -> WorldQueryEngine:
+        """
+        :param snapshot: The world when the conversation starts.
+        :return: The engine of the conversation, which starts with the location of the
+            robot revealed.
+        """
+        return cls(
+            world_graph=snapshot.world_graph,
+            open_containers=snapshot.open_containers,
+            revealed_location_identifiers={snapshot.robot_location},
+        )
+
     @classproperty
     def error_text(cls) -> str:
         """
@@ -342,22 +367,28 @@ class WorldQueryEngine:
     def answer_query(self, *, query: EqlQuery) -> WorldQueryResult:
         """
         :param query: A query of the model.
-        :return: The first matches, or the error text for a query that is not well
-            formed. Nothing is recorded as revealed.
+        :return: The first matches, for a query for items followed by what the robot
+            holds, or the error text for a query that is not well formed. Nothing is
+            recorded as revealed.
         """
         if not query.is_well_formed:
             return WorldQueryResult(text=self.error_text)
         matches = self.compile_query(query=query).tolist()
-        if not matches:
-            return WorldQueryResult(text="No matches.")
         shown = matches[: self.maximum_returned_matches]
         rooms = self.group_by_room(matches=shown)
         lines = [
             self.describe_room(room=room, places=places)
             for room, places in rooms.items()
-        ]
+        ] or ["No matches."]
         if len(matches) > len(shown):
             lines.append(f"More matches: {len(matches) - len(shown)}")
+        held_identifiers = (
+            [item.identifier for item in self.world_graph.held_objects]
+            if query.variable is QueryVariable.ITEM
+            else []
+        )
+        if held_identifiers:
+            lines.append(f"holding: {', '.join(held_identifiers)}")
         return WorldQueryResult(
             text="\n".join(lines),
             location_identifiers=frozenset(
@@ -369,7 +400,8 @@ class WorldQueryEngine:
                 for places in rooms.values()
                 for items in places.values()
                 for identifier in items
-            ),
+            )
+            | frozenset(held_identifiers),
         )
 
     def execute_query(self, *, query: EqlQuery) -> WorldQueryResult:

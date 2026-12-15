@@ -59,14 +59,12 @@ from cramspeech.inference.world_reader import WorldGraphReader
 from cramspeech.planning_core.exceptions import PlanLanguageError
 
 plan_model = PlanModel(model_path=Path("plan-q4.gguf"))
-world_graph = WorldGraphReader(world=world).read_world_graph(world_identifier="arena")
+snapshot = WorldGraphReader(world=world).read_snapshot(world_identifier="arena")
 
 transcript = recognizer.hear_next_utterance(timeout=10.0)
 conversation = plan_model.plan_instruction(
     instruction=transcript.text,
-    world_graph=world_graph,          # the rooms, furniture and objects of the world
-    robot_location="kitchen_1",       # the room or place the robot stands at
-    open_containers=frozenset({"fridge_1"}),  # none by default
+    snapshot=snapshot,  # the world, what stands open, and where the robot is and what it holds
 )
 if isinstance(conversation, PlanLanguageError):  # a turn was cut off
     raise conversation
@@ -75,8 +73,10 @@ for exchange in conversation.exchanges:          # what the model looked up
 print(conversation.plan_turn.plan.to_python_text())
 ```
 
-- `WorldGraphReader` needs the extra `world`. It reads no door or drawer positions and not where
-  the robot stands, so the caller passes both.
+- `WorldGraphReader` needs the extra `world`. The world has to hold exactly one robot. Furniture
+  counts as open once one of its doors or drawers is almost fully open
+  (`minimum_opening_ratio`), and the model only reads `[open]` or `[closed]`.
+- An answer about objects ends with what the robot holds, such as `holding: cup_1`.
 - Each turn is held by a grammar to calls of the world query tool or a plan in the plan
   language. A plan names only the robot location and the rooms, places and objects an answer
   showed, and may name any object by its word.

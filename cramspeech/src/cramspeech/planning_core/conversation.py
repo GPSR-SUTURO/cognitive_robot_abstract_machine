@@ -26,7 +26,7 @@ from cramspeech.planning_core.plan_language import (
     InstructionPlan,
     PlanStep,
 )
-from cramspeech.planning_core.world import WorldGraph
+from cramspeech.planning_core.world import WorldSnapshot
 
 
 # %% vocabulary
@@ -402,6 +402,12 @@ class QueryExchange:
     The text of the answer to each call, in the order of the calls.
     """
 
+    is_mistake: bool = False
+    """
+    Whether the queries were wrong on purpose, so that the model sees them and their
+    answers but does not learn to write them.
+    """
+
 
 @dataclass(frozen=True, kw_only=True)
 class PlanningConversation:
@@ -433,10 +439,14 @@ class PlanningConversation:
     @property
     def queries(self) -> tuple[EqlQuery, ...]:
         """
-        Every query of the conversation, in the order the model asks them.
+        Every query of the conversation that reveals something, in the order the model
+        asks them. The queries of a mistake are left out.
         """
         return tuple(
-            query for exchange in self.exchanges for query in exchange.turn.queries
+            query
+            for exchange in self.exchanges
+            if not exchange.is_mistake
+            for query in exchange.turn.queries
         )
 
 
@@ -450,15 +460,11 @@ class InstructionPlanner(ABC):
         self,
         *,
         instruction: str,
-        world_graph: WorldGraph,
-        robot_location: str,
-        open_containers: frozenset[str] = frozenset(),
+        snapshot: WorldSnapshot,
     ) -> PlanningConversation | PlanLanguageError:
         """
         :param instruction: The spoken instruction.
-        :param world_graph: The world as the map shows it.
-        :param robot_location: The room or place the robot stands at.
-        :param open_containers: The places that stand open.
+        :param snapshot: The world when the instruction is given.
         :return: The queries, their answers and the plan, or why a turn is no tool call
             and no plan.
         """
@@ -491,6 +497,11 @@ class ChatMessage:
     text: str
     """
     What the message says.
+    """
+
+    is_learned: bool = True
+    """
+    Whether a model learns to write the message, if the assistant writes it.
     """
 
 
@@ -627,6 +638,7 @@ class MultiTurnChatFormatter:
                     text=exchange.turn.render_text(
                         reasoning_format=self.reasoning_format
                     ),
+                    is_learned=not exchange.is_mistake,
                 )
             )
             messages.append(
@@ -645,8 +657,8 @@ class MultiTurnChatFormatter:
         """
         :param messages: Messages of a chat.
         :return: The messages, each opened by its tag and role and closed by its end
-            tag and a line feed. Only the text and the end tag of an assistant message
-            are learned.
+            tag and a line feed. Only the text and the end tag of a learned assistant
+            message are learned.
         """
         return [
             part
@@ -658,7 +670,8 @@ class MultiTurnChatFormatter:
                 ),
                 ChatTextPart(
                     text=f"{message.text}{ChatMarkup.MESSAGE_END}",
-                    is_learned=message.role is ChatRole.ASSISTANT,
+                    is_learned=message.role is ChatRole.ASSISTANT
+                    and message.is_learned,
                 ),
                 ChatTextPart(text="\n", is_learned=False),
             )
