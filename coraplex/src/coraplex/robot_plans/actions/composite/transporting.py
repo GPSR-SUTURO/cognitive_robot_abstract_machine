@@ -10,7 +10,7 @@ from typing_extensions import Self
 
 from krrood.entity_query_language.factories import a, variable_from, variable
 from coraplex.datastructures.enums import ReachFraction
-from coraplex.locations.locations import NavigableLocation, ReachabilityLocation
+from coraplex.locations.locations import ReachabilityLocation
 from cramph.context import StatechartContext
 from cramph.node import StatechartNode
 from coraplex.robot_plans.actions.base import SequentialAction
@@ -34,10 +34,7 @@ from krrood.entity_query_language.query.match import Match
 from semantic_digital_twin.robots.robot_parts import Arm
 from semantic_digital_twin.grasping.grasp_candidates import GraspCandidate
 from semantic_digital_twin.semantic_annotations.mixins import IsGraspable
-from semantic_digital_twin.semantic_annotations.semantic_annotations import (
-    Floor,
-    Handle,
-)
+from semantic_digital_twin.semantic_annotations.semantic_annotations import Handle
 from krrood_spatial_math.spatial_types import Pose, Pose2D
 
 # %% actions running other actions as their steps
@@ -90,25 +87,8 @@ class TransportAction(SequentialAction):
                 context=context,
                 number_of_grasps=number_of_grasps,
             ),
-            place=a(MoveAndPlaceAction)(
-                carry=a(CarryAction)(
-                    navigate=a(NavigateAction)(
-                        planar_goal_pose=variable(
-                            Pose2D,
-                            domain=ReachabilityLocation(
-                                target_pose=goal_pose,
-                                arm=arm,
-                                context=context,
-                            ),
-                        )
-                    ),
-                    holding_arms=[arm],
-                ),
-                face_and_look_at=a(FaceAndLookAtAction)(
-                    face_at=a(FaceAtAction)(look_target=goal_pose),
-                    look_at=a(LookAtAction)(look_target=goal_pose),
-                ),
-                place=a(PlaceAction)(arm=arm, graspable=graspable, goal_pose=goal_pose),
+            place=MoveAndPlaceAction.from_reachable_standing_position(
+                graspable=graspable, goal_pose=goal_pose, arm=arm, context=context
             ),
         )
 
@@ -194,6 +174,52 @@ class MoveAndPlaceAction(SequentialAction):
                 look_at=LookAtAction(look_target=goal_pose),
             ),
             place=PlaceAction(arm=arm, graspable=graspable, goal_pose=goal_pose),
+        )
+
+    @classmethod
+    def from_reachable_standing_position(
+        cls,
+        *,
+        graspable: IsGraspable,
+        goal_pose: Pose,
+        arm: Arm,
+        context: StatechartContext,
+        free_floor_clearance: float | None = None,
+    ) -> Match:
+        """
+        :param graspable: The object to put down.
+        :param goal_pose: Where to put the object down.
+        :param arm: The arm that holds the object.
+        :param context: The context of the plan the steps run in, whose robot performs
+            them.
+        :param free_floor_clearance: If given, the robot stands only on the free floor,
+            this much further than its radius from obstacles, in meters.
+        :return: The step placing the object, standing wherever the goal can be reached
+            from, with the standing pose left open.
+        """
+        reachable = ReachabilityLocation(
+            target_pose=goal_pose, arm=arm, context=context
+        )
+        standing_position = variable(
+            Pose2D,
+            domain=(
+                reachable
+                if free_floor_clearance is None
+                else reachable.restrict_to_free_floor(
+                    obstacle_clearance=free_floor_clearance
+                )
+            ),
+        )
+        return a(cls)(
+            carry=a(CarryAction)(
+                navigate=a(NavigateAction)(planar_goal_pose=standing_position),
+                holding_arms=[arm],
+            ),
+            face_and_look_at=a(FaceAndLookAtAction)(
+                face_at=a(FaceAtAction)(look_target=goal_pose),
+                look_at=a(LookAtAction)(look_target=goal_pose),
+            ),
+            place=a(PlaceAction)(arm=arm, graspable=graspable, goal_pose=goal_pose),
         )
 
     def create_steps(self) -> list[StatechartNode]:
@@ -290,11 +316,8 @@ class MoveAndPickUpAction(SequentialAction):
             domain=(
                 reachable
                 if free_floor_clearance is None
-                else NavigableLocation(
-                    location=reachable,
-                    context=context,
-                    floors=context.world.get_semantic_annotations_by_type(Floor),
-                    obstacle_clearance=free_floor_clearance,
+                else reachable.restrict_to_free_floor(
+                    obstacle_clearance=free_floor_clearance
                 )
             ),
         )

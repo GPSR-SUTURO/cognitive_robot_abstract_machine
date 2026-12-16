@@ -10,8 +10,11 @@ import json
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import cached_property
+from pathlib import Path
 
+import huggingface_hub
 from llama_cpp import LlamaGrammar
+from typing_extensions import Self
 
 from cramspeech.inference.language_model import LocalLanguageModel
 from cramspeech.planning_core.conversation import (
@@ -238,6 +241,22 @@ class AgentTurnGrammar:
 
 
 # %% Plan model
+class DefaultPlanModel(StrEnum):
+    """
+    The trained plan model on Hugging Face.
+    """
+
+    REPOSITORY = "wijan/better-plan-v2"
+    """
+    The repository of the plan model.
+    """
+
+    FILE = "plan_model_q4_k_m.gguf"
+    """
+    The model with 4-bit weights, about 2 GB.
+    """
+
+
 @dataclass(kw_only=True)
 class PlanModel(LocalLanguageModel, InstructionPlanner, QuestionAnswerer):
     """
@@ -276,6 +295,17 @@ class PlanModel(LocalLanguageModel, InstructionPlanner, QuestionAnswerer):
     The temperature the turns of a plan are sampled at. Zero always takes the likeliest
     token, so an instruction always gives the same plan.
     """
+
+    @classmethod
+    def from_hugging_face(cls) -> Self:
+        """
+        :return: A model of :class:`DefaultPlanModel`, downloaded into the Hugging Face
+            cache on the first call and taken from there afterwards.
+        """
+        model_file = huggingface_hub.hf_hub_download(
+            repo_id=DefaultPlanModel.REPOSITORY, filename=DefaultPlanModel.FILE
+        )
+        return cls(model_path=Path(model_file))
 
     @cached_property
     def formatter(self) -> MultiTurnChatFormatter:
