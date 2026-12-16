@@ -43,8 +43,8 @@ from coraplex.plans.context_extensions import RobotAccess
 from coraplex.plans.executors import (
     PhysicallySimulatedPlanExecutor,
     PlanExecutor,
-    RealRobotPlanExecutor,
 )
+from coraplex.pumas_navigation import PumasPlanExecutor
 from coraplex.robot_plans.actions.core.navigation import FaceAtAction
 from coraplex.robot_plans.transformation_by_room import RoomVisitPlanner
 from cramph.composites import Sequence
@@ -356,8 +356,8 @@ class GeneratedCommandDemonstration(RobotDemonstration):
     executor_type: type[PlanExecutor] = PhysicallySimulatedGraspingPlanExecutor
     """
     Runs the plan in MuJoCo, counting fingers that press on the milk as at rest, unless
-    it is :class:`~coraplex.plans.executors.RealRobotPlanExecutor`, which drives the real
-    HSR.
+    it is :class:`~coraplex.pumas_navigation.PumasPlanExecutor`, which drives the real
+    HSR, its base with Pumas.
     """
 
     collision_avoidance: bool = True
@@ -1009,7 +1009,9 @@ def main(
     headless: bool = False,
     perceives: bool = True,
     instruction: str | None = None,
-    plan_model_path: Path = Path("/home/suturo/Downloads/plan-q4.gguf"), # /home/hanna/SUTURO_Master/nlp_llm/ # /home/suturo/Downloads
+    plan_model_path: Path = Path(
+        "/home/suturo/Downloads/plan-q4.gguf"
+    ),  # /home/hanna/SUTURO_Master/nlp_llm/ # /home/suturo/Downloads
     listening_timeout: float = 30.0,
 ) -> World:
     """Run the demonstration, in which the robot receives its instruction at the
@@ -1033,7 +1035,7 @@ def main(
         written_instruction=instruction,
         listening_timeout=listening_timeout,
         executor_type=(
-            RealRobotPlanExecutor
+            PumasPlanExecutor
             if uses_real_robot
             else PhysicallySimulatedGraspingPlanExecutor
         ),
