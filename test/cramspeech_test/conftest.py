@@ -1,7 +1,7 @@
 """
 Fixtures that replace the microphone driver, the models, the ``piper`` program, the
-voice repository and the loudspeaker, the recordings tests play through them, and
-background listeners.
+voice repository and the loudspeaker, the recordings tests play through them, background
+listeners and the world graph the queries are asked about.
 """
 
 from __future__ import annotations
@@ -14,6 +14,14 @@ import huggingface_hub
 import pytest
 import sounddevice
 from cramspeech.microphone import Microphone
+from cramspeech.planning_core.world import (
+    ObjectNode,
+    PlaceCapability,
+    PlaceNode,
+    RoomKind,
+    RoomNode,
+    WorldGraph,
+)
 from cramspeech.speech_detection import SpeechDetector
 from cramspeech.speech_recognizer import BackgroundListener, SpeechRecognizer
 from cramspeech.transcription import WhisperTranscriber
@@ -290,3 +298,69 @@ def background_listener(
     yield listener
     if listener.listening is not None and not stop_in_time(listener):
         pytest.fail("The background listener did not stop.")
+
+
+# %% World graph
+@pytest.fixture
+def world_graph() -> WorldGraph:
+    """
+    :return: A kitchen and a bedroom that both have a table with fruit, and a fridge
+        with an object on top and an object inside.
+    """
+    surface = frozenset({PlaceCapability.SUPPORTING_SURFACE})
+    return WorldGraph(
+        world_identifier="two_rooms",
+        source_digest="",
+        rooms=(
+            RoomNode(identifier="kitchen_1", kind=RoomKind.KITCHEN),
+            RoomNode(identifier="bedroom_1", kind=RoomKind.BEDROOM),
+        ),
+        places=(
+            PlaceNode(
+                identifier="side_table_1",
+                label="side table",
+                category_labels=("table", "furniture"),
+                room_identifier="kitchen_1",
+                capabilities=surface,
+            ),
+            PlaceNode(
+                identifier="desk_1",
+                label="desk",
+                category_labels=("table", "furniture"),
+                room_identifier="bedroom_1",
+                capabilities=surface,
+            ),
+            PlaceNode(
+                identifier="fridge_1",
+                label="fridge",
+                category_labels=("cabinet", "furniture"),
+                room_identifier="kitchen_1",
+                capabilities=surface | {PlaceCapability.OPENABLE},
+            ),
+        ),
+        objects=(
+            ObjectNode(
+                identifier="apple_1",
+                label="apple",
+                category_labels=("fruit", "food"),
+                place_identifier="side_table_1",
+            ),
+            ObjectNode(
+                identifier="knife_1", label="knife", place_identifier="side_table_1"
+            ),
+            ObjectNode(
+                identifier="orange_1",
+                label="orange",
+                category_labels=("fruit", "food"),
+                place_identifier="desk_1",
+            ),
+            ObjectNode(identifier="bowl_1", label="bowl", place_identifier="fridge_1"),
+            ObjectNode(
+                identifier="tomato_1",
+                label="tomato",
+                category_labels=("fruit", "food"),
+                place_identifier="fridge_1",
+                is_enclosed=True,
+            ),
+        ),
+    )

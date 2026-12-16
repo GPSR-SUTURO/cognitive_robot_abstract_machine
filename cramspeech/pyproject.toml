@@ -27,6 +27,11 @@ classifiers = [
 keywords = ["robotics", "speech recognition", "whisper", "pycram"]
 requires-python = ">=3.11"
 
+[project.optional-dependencies]
+# Reading a CRAM world into the world graph a plan is made on.
+world = [
+    "semantic_digital_twin>=26.10.0",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -34,10 +39,21 @@ include = ["cramspeech*"]
 
 [tool.setuptools.package-data]
 "cramspeech.inference" = ["resources/*"]
+"cramspeech.planning_core" = ["resources/*"]
 
 [dependency-groups]
 workspace = [
     "krrood",
+]
+
+[tool.krrood.core-boundary]
+# What runtime planning needs, which loads without a language model or a semantic digital twin.
+core = [
+    "cramspeech.planning_core",
+]
+dependencies = [
+    "krrood",
+    "typing_extensions",
 ]
 
 [project.urls]

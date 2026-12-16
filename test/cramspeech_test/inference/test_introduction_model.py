@@ -18,7 +18,7 @@ from cramspeech.inference.introduction_model import (
 from cramspeech.inference.resource_files import InferenceResourcePath
 from llama_cpp import LlamaGrammar
 
-from ..dataset.language_model_stand_ins import LanguageModelWritingTextsInTurn
+from ..dataset.language_model_stand_ins import LanguageModelWritingTurns
 
 
 # %% Fixtures
@@ -28,7 +28,7 @@ def introduction_model_writing(texts: list[str]) -> IntroductionModel:
     :return: An introduction model whose language model writes *texts*.
     """
     model = IntroductionModel(model_path=Path("instruct_model.gguf"))
-    model.language_model = LanguageModelWritingTextsInTurn(texts=texts)
+    model.language_model = LanguageModelWritingTurns(turns=texts)
     return model
 
 

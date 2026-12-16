@@ -1,18 +1,20 @@
 """
 Running a language model in GGUF format with llama.cpp, its output held to a format by a
-grammar.
+grammar where one is given.
 """
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 from functools import cached_property
 from pathlib import Path
 
 from krrood.patterns.classproperty import classproperty
-from llama_cpp import Llama, LlamaGrammar
-from typing_extensions import Any
+from llama_cpp import Llama, LlamaGrammar, llama_supports_gpu_offload
+
+from cramspeech.planning_core.conversation import ChatMarkup
 
 
 # %% Completions
@@ -30,27 +32,6 @@ class CompletionKey(StrEnum):
     """
     What the model wrote, without the prompt.
     """
-
-
-@dataclass(kw_only=True)
-class ModelAnswer:
-    """
-    What the language model wrote for one prompt.
-    """
-
-    text: str
-    """
-    The text the model wrote, in the format its grammar allows.
-    """
-
-    @classmethod
-    def from_json(cls, *, payload: dict[str, Any]) -> ModelAnswer:
-        """
-        :param payload: The model's completion with one choice, as llama.cpp returns it.
-        :return: The answer the completion holds.
-        """
-        [choice] = payload[CompletionKey.CHOICES]
-        return cls(text=choice[CompletionKey.TEXT])
 
 
 # %% Compute device
@@ -72,12 +53,11 @@ class ComputeDevice(IntEnum):
     """
 
 
-# %% Grammar constrained model
+# %% Local language model
 @dataclass(kw_only=True)
-class GrammarConstrainedModel:
+class LocalLanguageModel:
     """
-    A language model in GGUF format that writes only what a grammar allows, always the
-    same text for the same prompt.
+    A language model in GGUF format that runs on this computer.
     """
 
     model_path: Path
@@ -93,11 +73,6 @@ class GrammarConstrainedModel:
     context_token_count: int = 2048
     """
     The most tokens the prompt and the output may hold together.
-    """
-
-    maximum_output_token_count: int = 1024
-    """
-    The most tokens the model writes for one prompt.
     """
 
     @classproperty
@@ -119,8 +94,14 @@ class GrammarConstrainedModel:
     @cached_property
     def language_model(self) -> Llama:
         """
-        :return: The loaded model.
+        :return: The loaded model, with a warning in the log if it runs on the CPU
+            although :attr:`device` is the graphics card.
         """
+        if self.device is ComputeDevice.GPU and not llama_supports_gpu_offload():
+            logging.getLogger(__name__).warning(
+                "llama-cpp-python was installed without graphics card support, so the "
+                "model runs on the CPU. The README of cramspeech says how to rebuild it."
+            )
         return Llama(
             model_path=str(self.model_path),
             n_gpu_layers=self.device,
@@ -128,18 +109,31 @@ class GrammarConstrainedModel:
             verbose=False,
         )
 
-    def complete(self, *, prompt: str, grammar: LlamaGrammar) -> ModelAnswer:
+    def complete_text(
+        self,
+        *,
+        prompt: str,
+        maximum_token_count: int,
+        temperature: float,
+        grammar: LlamaGrammar | None = None,
+        seed: int | None = None,
+    ) -> str:
         """
-        :param prompt: The text the model continues.
-        :param grammar: The format the answer is held to.
-        :return: What the model wrote after the prompt, at most
-            :attr:`maximum_output_token_count` tokens.
+        :param prompt: The chat so far, ending where the next assistant message begins.
+        :param maximum_token_count: The most tokens the model writes.
+        :param temperature: How far the sampling strays from the likeliest token.
+        :param grammar: What the model may write, or none to let it write anything.
+        :param seed: Makes sampling the same on every run, or none for a random seed.
+        :return: What the model writes until the message ends.
         """
         completion = self.language_model.create_completion(
-            prompt,
-            max_tokens=self.maximum_output_token_count,
-            temperature=self.greedy_temperature,
+            prompt=prompt,
+            max_tokens=maximum_token_count,
+            temperature=temperature,
             repeat_penalty=self.no_repetition_penalty,
             grammar=grammar,
+            stop=[ChatMarkup.MESSAGE_END],
+            seed=seed,
         )
-        return ModelAnswer.from_json(payload=completion)
+        [choice] = completion[CompletionKey.CHOICES]
+        return choice[CompletionKey.TEXT]

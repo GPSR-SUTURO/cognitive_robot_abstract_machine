@@ -15,11 +15,6 @@ class InferenceResourcePath(PathEnumeration):
     The files the inference package ships and reads.
     """
 
-    PLAN_GRAMMAR = Path(__file__).parent / "resources" / "plan_grammar.gbnf"
-    """
-    The llama.cpp grammar that holds the model to the plan format.
-    """
-
     INTRODUCTION_GRAMMAR = (
         Path(__file__).parent / "resources" / "introduction_grammar.gbnf"
     )

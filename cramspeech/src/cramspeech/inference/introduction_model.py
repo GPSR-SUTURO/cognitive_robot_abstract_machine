@@ -16,7 +16,7 @@ import huggingface_hub
 from llama_cpp import LlamaGrammar
 from typing_extensions import Any
 
-from cramspeech.inference.language_model import GrammarConstrainedModel
+from cramspeech.inference.language_model import LocalLanguageModel
 from cramspeech.inference.resource_files import InferenceResourcePath
 
 
@@ -107,7 +107,7 @@ class DefaultIntroductionModel(StrEnum):
 
 
 @dataclass(kw_only=True)
-class IntroductionModel(GrammarConstrainedModel):
+class IntroductionModel(LocalLanguageModel):
     """
     Reads a guest's name and favourite drink from the guest's answer to a question, with
     a general instruct model in the chat format of Qwen.
@@ -173,9 +173,14 @@ class IntroductionModel(GrammarConstrainedModel):
             answer=answer,
             robot_name=robot_name,
         )
-        model_answer = self.complete(prompt=prompt, grammar=self.grammar)
+        introduction_text = self.complete_text(
+            prompt=prompt,
+            maximum_token_count=self.maximum_output_token_count,
+            temperature=self.greedy_temperature,
+            grammar=self.grammar,
+        )
         introduction = GuestIntroduction.from_json(
-            payload=json.loads(model_answer.text)
+            payload=json.loads(introduction_text)
         )
         if introduction.name is not None and (
             introduction.name.casefold() == robot_name.casefold()

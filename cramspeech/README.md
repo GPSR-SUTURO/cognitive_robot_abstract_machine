@@ -193,31 +193,44 @@ Whisper runs on a graphics card by itself when faster-whisper finds one, and on 
 
 ## Plans from an instruction
 
-`PlanModel` turns a spoken instruction into plans with a trained language model in GGUF format,
-run by [llama.cpp](https://github.com/ggml-org/llama.cpp):
+`PlanModel` turns a spoken instruction into a plan with a language model in GGUF format, run by
+[llama.cpp](https://github.com/ggml-org/llama.cpp). Before it names a room or a place, the model
+looks it up with the world query tool, which takes one EQL query such as
+`query_world(eql="an(entity(item).where(contains(item.names, 'apple')))")`:
 
 ```python
 from pathlib import Path
 
-from cramspeech.inference.plan_model import ComputeDevice, PlanModel
+from cramspeech.inference.plan_model import PlanModel
+from cramspeech.inference.world_reader import WorldGraphReader
+from cramspeech.planning_core.exceptions import PlanLanguageError
 
-plan_model = PlanModel(
-    model_path=Path("plan-q4.gguf"),
-    device=ComputeDevice.GPU,                      # the default, falls back to the CPU
-    maximum_output_token_count=1024,               # longer plans need more
-)
+plan_model = PlanModel(model_path=Path("plan-q4.gguf"))
+snapshot = WorldGraphReader(world=world).read_snapshot(world_identifier="arena")
 
 transcript = recognizer.hear_next_utterance(timeout=10.0)
-instruction_plans = plan_model.write_plans(instruction=transcript.text)
-for plan in instruction_plans.plans:               # one plan per task of the instruction
-    print(plan.summary)
-    for step in plan.steps:
-        print(" ", step.action, step.object_name, step.location, step.person, step.text)
+conversation = plan_model.plan_instruction(
+    instruction=transcript.text,
+    snapshot=snapshot,  # the world, what stands open, and where the robot is and what it holds
+)
+if isinstance(conversation, PlanLanguageError):  # a turn was cut off
+    raise conversation
+for exchange in conversation.exchanges:          # what the model looked up
+    print(exchange.turn.queries, exchange.responses)
+print(conversation.plan_turn.plan.to_python_text())
 ```
 
-- The model can only write what [`plan_grammar.gbnf`](src/cramspeech/inference/resources/plan_grammar.gbnf)
-  allows: the plan format it was trained on, with any words for objects, locations and people.
+- `WorldGraphReader` needs the extra `world`. The world has to hold exactly one robot. Furniture
+  counts as open once one of its doors or drawers is almost fully open
+  (`minimum_opening_ratio`), and the model only reads `[open]` or `[closed]`.
+- An answer about objects ends with what the robot holds, such as `holding: cup_1`.
+- Each turn is held by a grammar to calls of the world query tool or a plan in the plan
+  language. A plan names only the robot location and the rooms, places and objects an answer
+  showed, and may name any object by its word.
+- After `maximum_query_turn_count` turns of queries, the model has to give the plan.
 - The model is loaded on the first instruction and then kept.
+- A turn that reaches `maximum_turn_token_count` is cut off, and `plan_instruction` returns why
+  its text is no tool call and no plan instead of the conversation.
 - llama-cpp-python, which the CRAM workspace already installs for robokudo, runs on the CPU as
   installed. With an NVIDIA graphics card and the CUDA toolkit, rebuild it once with CUDA, and
   again after every llama-cpp-python update:

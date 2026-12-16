@@ -15,7 +15,7 @@ from .dataset.conversation_stand_ins import (
     VoiceWritingDownSentences,
 )
 from .dataset.demo_modules import HumanRobotInteractionDemoModule
-from .dataset.language_model_stand_ins import LanguageModelWritingTextsInTurn
+from .dataset.language_model_stand_ins import LanguageModelWritingTurns
 
 demo = HumanRobotInteractionDemoModule.DEMO.load()
 Conversation = demo.Conversation
@@ -37,9 +37,7 @@ def interaction_hearing(
     :return: An interaction that writes down what the robot says.
     """
     introduction_model = IntroductionModel(model_path=Path("instruct_model.gguf"))
-    introduction_model.language_model = LanguageModelWritingTextsInTurn(
-        texts=model_texts
-    )
+    introduction_model.language_model = LanguageModelWritingTurns(turns=model_texts)
     return HumanRobotInteraction(
         conversation=Conversation(
             voice=VoiceWritingDownSentences(),
