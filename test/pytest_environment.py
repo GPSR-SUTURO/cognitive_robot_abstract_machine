@@ -30,6 +30,12 @@ class PytestEnvironmentVariable(StrEnum):
     runs; absent on a developer's own machine.
     """
 
+    PLAN_MODEL = "CRAM_PLAN_MODEL"
+    """
+    Names the GGUF file of a trained plan model; absent, the test that loads one is
+    skipped.
+    """
+
 
 def runs_in_continuous_integration() -> bool:
     """

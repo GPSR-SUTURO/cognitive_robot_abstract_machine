@@ -127,3 +127,40 @@ def test_unreadable_turn_ends_the_conversation(
         runner.score_rollout(rollout=rollout).reward
         == ConversationScorer().reward_scorer.unreadable_reward
     )
+
+
+# %% plan turns
+def test_model_that_only_plans_starts_after_the_queries_of_the_oracle(
+    episode: TaskBundle,
+) -> None:
+    """
+    The prompt is the oracle conversation up to its plan, the plan of the oracle gets
+    the reward of the whole oracle conversation, and a further query ends the rollout.
+    """
+    conversation = episode.conversation
+    runner = ConversationRolloutRunner(
+        tokenizer=CharacterTokenizer(), oracle_writes_queries=True
+    )
+    plan_text = conversation.plan_turn.render_text()
+    query_text = conversation.exchanges[0].turn.render_text()
+
+    planned, asking = (
+        runner.roll_out(
+            episodes=[episode], generator=GeneratorWritingTurns(turns=[text])
+        )[0]
+        for text in (plan_text, query_text)
+    )
+
+    assert MultiTurnChatFormatter().render_conversation(conversation=conversation) == (
+        f"{runner.render_first_prompt(episode=episode)}{plan_text}"
+        f"{ChatMarkup.MESSAGE_END}\n"
+    )
+    assert planned.conversation == conversation
+    assert runner.score_rollout(
+        rollout=planned
+    ) == ConversationScorer().score_conversation(
+        episode=episode, conversation=conversation
+    )
+    assert asking.conversation == QueryTurnLimitReached(
+        query_turn_count=len(conversation.exchanges)
+    )

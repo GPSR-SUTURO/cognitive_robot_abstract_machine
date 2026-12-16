@@ -159,7 +159,7 @@ gpsr-general-chat --model-path qwen2.5-3b-instruct-q4_k_m.gguf --chat-count 800 
 
 # 2. The oracle conversations of 4500 training episodes plus 15% general chats, and the
 #    conversations of the validation split.
-gpsr-training-chats --dataset-directory data/gpsr_planner_dataset --episode-count 4500 \
+gpsr-training-chats --dataset-directory data/gpsr_planner_dataset \
     --general-chat-path ~/gpsr_training/general_chats.jsonl \
     --output-path ~/gpsr_training/chats.jsonl
 gpsr-training-chats --dataset-directory data/gpsr_planner_dataset --split validation \
@@ -179,56 +179,66 @@ source ~/gpsr_training/environment/bin/activate
 uv pip install --torch-backend auto -r cramspeech/training_requirements.in
 uv pip install --no-deps -e cramspeech
 
-# 4. QLoRA for 1320 steps, which is about two passes over the chats, then GGUF.
+# 4. QLoRA for at most 1320 steps, which is about two passes over the chats, then GGUF.
 cd ~/gpsr_training
 source environment/bin/activate
-python -m cramspeech.plan_training.sft \
-    --chat-path chats.jsonl --validation-chat-path validation_chats.jsonl \
-    --maximum-step-count 1320 --validation-interval-steps 100 --run-directory first_run
+python -m cramspeech.plan_training.sft
 ```
 
+It reads `chats.jsonl` and `validation_chats.jsonl` in the current folder and writes `fine_tuning/`.
+Every setting has a default, and `--help` lists them.
+
+- Three things keep the model from learning the chats by heart. Every 100 steps the run measures the
+  loss on the validation chats, which the model never learns. It stops after three measurements
+  without a lower loss, and it saves the adapter of the lowest one, not the last one. LoRA dropout
+  and weight decay also hold it back.
 - For an AMD card, install with `--torch-backend rocm7.2` and
   `--override <(printf "%s\n" "triton; sys_platform == 'never'" "xformers; sys_platform == 'never'")`,
   since those two packages only work with CUDA.
 - The run detects the graphics card. On NVIDIA, Unsloth chooses the fastest way to batch the
   chats. On AMD, batches are padded, since the other way crashes on ROCm.
-- Add `--maximum-step-count 20 --run-directory trial_run` for a trial run of a few minutes.
+- Add `--maximum-step-count 20 --run-directory trial_run --no-export-gguf` for a trial run of a few
+  minutes.
 - If the card runs out of memory, use `--training-batch-size 2 --gradient-accumulation-steps 4`,
   which learns the same number of chats per step.
-- A chat longer than `--maximum-sequence-length` is left out, never cut. The log and
-  `summary.json` say how many were.
+- A chat longer than `--maximum-sequence-length` is left out, never cut. The log says how many were.
 
 Measure the model in the workspace environment. The result counts why plans fail and how often
 each kind of episode succeeds, and lists every failed episode with the expected plan:
 
 ```bash
 gpsr-evaluate --dataset-directory data/gpsr_planner_dataset --split validation \
-    --model-path first_run/merged_model_gguf/Qwen2.5-3B-Instruct.Q4_K_M.gguf \
+    --model-path fine_tuning/merged_model_gguf/Qwen2.5-3B-Instruct.Q4_K_M.gguf \
     --output-path evaluation.json
 ```
 
-Reinforcement learning then improves the fine-tuned model with Dr. GRPO. In `conversation`
-mode the model plans four times per episode, asks for the world itself and gets the real
-answers. Each conversation is rewarded by running its plan on the truth of the world, as
-`gpsr-evaluate` does. Only the tokens the model wrote are learned:
+Reinforcement learning (GRPO) then improves the fine-tuned model. The model plans every episode four
+times, asks for the world itself and gets the real answers. Each conversation is rewarded by running
+its plan on the truth of the world, as `gpsr-evaluate` does, and the better ones of the four become
+more likely. A plan whose step cannot run gets partial credit for the commands it finished before,
+but less than any plan that runs to its end. Only the tokens the model wrote are learned:
 
 ```bash
-# 5. Dr. GRPO for 200 steps on training episodes 4500 to 5499, from the fine-tuned adapter.
-python -m cramspeech.plan_training.rl conversation \
-    --dataset-directory gpsr_planner_dataset --first-episode 4500 --episode-count 1000 \
-    --adapter-directory first_run/lora_adapter --run-directory grpo
+# 5. At most 200 steps on training episodes 4500 to 5499, which fine-tuning did not use. The dataset
+#    has to be in the same folder, as gpsr_planner_dataset/.
+python -m cramspeech.plan_training.rl
 ```
 
-- `plan_turn` mode instead reinforces only the plan after the queries and answers of the
-  oracle, from the file `gpsr-plan-turn-tasks` writes. It teaches the model to stop asking, so
-  `conversation` is the mode to use.
+It starts from `fine_tuning/lora_adapter` and writes `reinforcement/`.
+
+- Before the first step and every 50 steps, the model plans 200 validation episodes. The run stops
+  after two measurements without a higher reward and saves the adapter of the highest one.
+  `validation_values` in `summary.json` starts with the fine-tuned model, so compare the others to
+  it: if none is higher, keep the fine-tuned model.
+- `--policy-loss grpo` takes the original GRPO loss instead of the one of Dr. GRPO. The original one
+  favours short conversations.
+- `--oracle-writes-queries` reinforces only the plan after the queries and answers of the oracle. It
+  teaches the model to stop asking, so leave it off.
 - Models trained on the former world query tool, with its arguments `query` and `location` and
   its `--query-signature` and `--response-format` flags, have to be fine-tuned again.
 - The model learns only the assistant turns: the instruction, the tool answers and the general
   questions are masked out of the loss.
-- With `--validation-chat-path`, the run measures the loss on chats it never learns and keeps the
-  adapter of the lowest one.
-- `--help` lists every setting. The run writes `lora_adapter/`, `tensorboard/`, `summary.json`
+- A run writes `lora_adapter/`, `tensorboard/`, `summary.json`
   and the GGUF file in `merged_model_gguf/`. The run directory must not exist yet.
 - Unsloth is not part of the CRAM workspace, because it pins older versions of `transformers`
   and `huggingface-hub`.

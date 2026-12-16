@@ -37,7 +37,6 @@ nlp-listen = "cramspeech.speech_node:ListenCommandLine.run"
 gpsr-export-dataset = "cramspeech.plan_dataset.world_sources:DatasetExportCommandLine.run"
 gpsr-general-chat = "cramspeech.plan_training.general_chat:GeneralChatCommandLine.run"
 gpsr-training-chats = "cramspeech.plan_training.training_chats:TrainingChatCommandLine.run"
-gpsr-plan-turn-tasks = "cramspeech.plan_training.training_chats:PlanTurnTaskCommandLine.run"
 gpsr-evaluate = "cramspeech.plan_training.evaluation:EvaluationCommandLine.run"
 
 [tool.setuptools.packages.find]

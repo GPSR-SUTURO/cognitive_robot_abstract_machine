@@ -38,29 +38,6 @@ class TooFewGeneralChats(DataclassException):
         return "Write more general chats or lower the share of general chats."
 
 
-@dataclass(kw_only=True)
-class TooFewEpisodes(DataclassException):
-    """
-    Raised when a training run asks for more episodes than its split holds.
-    """
-
-    needed_count: int
-    """
-    How many episodes the run asks for.
-    """
-
-    available_count: int
-    """
-    How many episodes the split holds.
-    """
-
-    def error_message(self) -> str:
-        return f"The run asks for {self.needed_count} episodes, but the split holds {self.available_count}."
-
-    def suggest_correction(self) -> str:
-        return "Ask for fewer episodes or export a larger training split."
-
-
 # %% graphics card
 @dataclass(kw_only=True)
 class NoGraphicsCard(DataclassException):

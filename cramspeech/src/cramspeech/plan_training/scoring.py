@@ -54,7 +54,8 @@ class PlanRewardScorer:
 
     failed_step_reward: float = -0.35
     """
-    The reward for any other step that cannot run.
+    The reward for any other step that cannot run, which rises towards
+    :attr:`containers_left_open_reward` with the share of the commands reached before.
     """
 
     containers_left_open_reward: float = -0.2
@@ -116,10 +117,10 @@ class PlanRewardScorer:
         if isinstance(report, UnreadablePlan):
             return self.unreadable_reward
         if isinstance(report, FailedStep):
-            return (
-                self.unrevealed_reward
-                if report.failure in self.clairvoyance_failures
-                else self.failed_step_reward
+            if report.failure in self.clairvoyance_failures:
+                return self.unrevealed_reward
+            return self.failed_step_reward + report.reached_command_share * (
+                self.containers_left_open_reward - self.failed_step_reward
             )
         if isinstance(report, ContainersLeftOpen):
             return self.containers_left_open_reward

@@ -1,7 +1,6 @@
 """
-The training data of a plan model: the chats of fine-tuning, oracle conversations and
-general chats that keep it answering what it knew before, and the plan turns of
-reinforcement learning with what judges them.
+The chats a plan model is fine-tuned on: oracle conversations, and general chats that
+keep it answering what it knew before.
 """
 
 from __future__ import annotations
@@ -15,29 +14,18 @@ from pathlib import Path
 from krrood.adapters.json_serializer import from_json, to_json
 from typing_extensions import TYPE_CHECKING, Any, Self, Sequence
 
-from cramspeech.plan_dataset.command_binder import (
-    DrawnInstruction,
-)
 from cramspeech.plan_dataset.dataset import (
-    DatasetFileName,
     DatasetSplit,
     TaskBundle,
 )
-from cramspeech.plan_dataset.planner import (
-    PlanVerifier,
-)
 from cramspeech.plan_training.command_line import CommandLineSettings
-from cramspeech.plan_training.exceptions import TooFewEpisodes, TooFewGeneralChats
-from cramspeech.plan_training.scoring import (
-    PlanRewardScorer,
-)
+from cramspeech.plan_training.exceptions import TooFewGeneralChats
 from cramspeech.planning_core.conversation import (
     ChatMessage,
     ChatRole,
     ChatTextPart,
     MultiTurnChatFormatter,
 )
-from cramspeech.planning_core.world import WorldGraph
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -206,112 +194,6 @@ class TokenizedChatSelection:
         return cls(chats=fitting_chats, left_out_count=left_out_count)
 
 
-# %% plan turns
-@dataclass(frozen=True, kw_only=True)
-class PlanTurnTask(JsonLineRecord):
-    """
-    The plan turn of an oracle conversation for a model to write: the conversation up to
-    it, and what judges the plan.
-    """
-
-    prompt: str
-    """
-    The chat with the instruction and the queries and answers of the oracle, ending
-    where the plan turn begins.
-    """
-
-    world_graph: WorldGraph
-    """
-    The world as the map shows it.
-    """
-
-    drawn_instruction: DrawnInstruction
-    """
-    The instruction with the state it starts in, its goal and its shortest plan.
-    """
-
-    allowed_identifiers: frozenset[str]
-    """
-    The identifiers the plan may name after the queries of the oracle.
-    """
-
-    @classmethod
-    def from_episode(
-        cls,
-        *,
-        episode: TaskBundle,
-    ) -> Self:
-        """
-        :param episode: The episode whose oracle conversation ends in the plan turn.
-        :return: The plan turn of the oracle conversation.
-        """
-        conversation = episode.conversation
-        return cls(
-            prompt=MultiTurnChatFormatter().render_prompt(
-                instruction=conversation.instruction,
-                robot_location=conversation.robot_location,
-                exchanges=conversation.exchanges,
-            ),
-            world_graph=episode.world_graph,
-            drawn_instruction=episode.drawn_instruction,
-            allowed_identifiers=episode.shown_identifiers(queries=conversation.queries),
-        )
-
-    def score_plan_text(self, *, text: str, scorer: PlanRewardScorer) -> float:
-        """
-        :param text: What a model wrote as the plan turn.
-        :param scorer: Turns the verification of the plan into a reward.
-        :return: The reward of the plan, run on the truth of the world, with the
-            queries of the oracle as the budget.
-        """
-        return scorer.score_plan(
-            report=PlanVerifier(world_graph=self.world_graph).verify_plan(
-                plan_text=text.strip(),
-                goal=self.drawn_instruction.goal,
-                state=self.drawn_instruction.state,
-                allowed_identifiers=self.allowed_identifiers,
-            ),
-            optimal_step_count=len(self.drawn_instruction.plan.steps),
-            query_count=0,
-            query_budget=0,
-        )
-
-
-@dataclass(kw_only=True)
-class PlanTurnReward:
-    """
-    Rewards the plans a model writes for plan turns.
-    """
-
-    tasks: Sequence[PlanTurnTask]
-    """
-    The plan turns, in the order of their task index.
-    """
-
-    scorer: PlanRewardScorer = field(default_factory=PlanRewardScorer)
-    """
-    Turns the verification of a plan into a reward.
-    """
-
-    def score_completions(
-        self,
-        *,
-        completions: Sequence[str],
-        task_index: Sequence[int],
-        **trainer_inputs: Any,
-    ) -> list[float]:
-        """
-        :param completions: The plans the model wrote.
-        :param task_index: The task each plan was written for.
-        :param trainer_inputs: The other inputs a trainer passes, which do not count.
-        :return: The reward of each plan.
-        """
-        return [
-            self.tasks[index].score_plan_text(text=completion, scorer=self.scorer)
-            for completion, index in zip(completions, task_index, strict=True)
-        ]
-
-
 # %% training mix
 @dataclass(kw_only=True)
 class TrainingChatMix:
@@ -402,7 +284,7 @@ class TrainingChatCommandLine(CommandLineSettings):
     The split whose episodes the chats are made of.
     """
 
-    episode_count: int = 500
+    episode_count: int = 4500
     """
     How many episodes of :attr:`split`, the first ones, become chats.
     """
@@ -421,75 +303,17 @@ class TrainingChatCommandLine(CommandLineSettings):
         """
         logging.basicConfig(level=logging.INFO)
         settings = cls.from_command_line(arguments=sys.argv[1:])
-        episodes = TaskBundle.read_json_lines(
-            path=settings.dataset_directory
-            / f"{settings.split}{DatasetFileName.EPISODE_SUFFIX}"
+        episodes = TaskBundle.read_split(
+            dataset_directory=settings.dataset_directory,
+            split=settings.split,
+            episode_count=settings.episode_count,
         )
-        if len(episodes) < settings.episode_count:
-            raise TooFewEpisodes(
-                needed_count=settings.episode_count, available_count=len(episodes)
-            )
         chats = TrainingChatMix(
-            episodes=episodes[: settings.episode_count],
+            episodes=episodes,
             general_chats=GeneralChat.read_json_lines(path=settings.general_chat_path),
             general_chat_share=settings.general_chat_share,
         ).render_chats()
         TrainingChat.write_json_lines(path=settings.output_path, records=chats)
         logging.getLogger(__name__).info(
             "Wrote %s chats into %s.", len(chats), settings.output_path
-        )
-
-
-@dataclass(frozen=True, kw_only=True)
-class PlanTurnTaskCommandLine(CommandLineSettings):
-    """
-    Write the plan turns of reinforcement learning.
-    """
-
-    dataset_directory: Path
-    """
-    The directory the plan dataset was exported to.
-    """
-
-    output_path: Path
-    """
-    The file the tasks go into, one per line.
-    """
-
-    first_episode: int = 500
-    """
-    The first episode of the training split to use, after those of fine-tuning.
-    """
-
-    episode_count: int = 1000
-    """
-    How many episodes to use.
-    """
-
-    @classmethod
-    def run(cls) -> None:
-        """
-        Read the settings from the command line and write the tasks.
-
-        :raises TooFewEpisodes: If the training split holds fewer episodes than asked
-            for.
-        """
-        logging.basicConfig(level=logging.INFO)
-        settings = cls.from_command_line(arguments=sys.argv[1:])
-        episodes = TaskBundle.read_json_lines(
-            path=settings.dataset_directory
-            / f"{DatasetSplit.TRAIN}{DatasetFileName.EPISODE_SUFFIX}"
-        )
-        last_episode = settings.first_episode + settings.episode_count
-        if len(episodes) < last_episode:
-            raise TooFewEpisodes(
-                needed_count=last_episode, available_count=len(episodes)
-            )
-        tasks = [
-            PlanTurnTask.from_episode(episode=episode)
-            for episode in episodes[settings.first_episode : last_episode]
-        ]
-        PlanTurnTask.write_json_lines(path=settings.output_path, records=tasks)
-        logging.getLogger(__name__).info(
-            "Wrote %s tasks into %s.", len(tasks), settings.output_path
         )

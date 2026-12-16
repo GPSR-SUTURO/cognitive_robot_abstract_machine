@@ -25,13 +25,11 @@ from cramspeech.inference.plan_model import PlanModel
 from cramspeech.plan_dataset.command_binder import DrawnInstruction
 from cramspeech.plan_dataset.commands import CommandCatalog, CommandFamily
 from cramspeech.plan_dataset.dataset import (
-    DatasetFileName,
     DatasetSplit,
     TaskBundle,
 )
 from cramspeech.plan_dataset.simulation import FailureKind, SituationKind
 from cramspeech.plan_training.command_line import CommandLineSettings
-from cramspeech.plan_training.exceptions import TooFewEpisodes
 from cramspeech.plan_training.scoring import (
     ConversationScorer,
     EpisodeEvaluation,
@@ -534,15 +532,11 @@ class EvaluationCommandLine(CommandLineSettings):
         :raises TooFewEpisodes: If the split holds fewer episodes than asked for.
         """
         plan_model = PlanModel(model_path=self.model_path)
-        episodes = TaskBundle.read_json_lines(
-            path=self.dataset_directory
-            / f"{self.split}{DatasetFileName.EPISODE_SUFFIX}"
+        episodes = TaskBundle.read_split(
+            dataset_directory=self.dataset_directory,
+            split=self.split,
+            episode_count=self.episode_count,
         )
-        if self.episode_count is not None and len(episodes) < self.episode_count:
-            raise TooFewEpisodes(
-                needed_count=self.episode_count, available_count=len(episodes)
-            )
-        episodes = episodes[: self.episode_count]
         started_at = time.monotonic()
         summary = InteractiveEpisodeEvaluator(planner=plan_model).evaluate_episodes(
             episodes=episodes

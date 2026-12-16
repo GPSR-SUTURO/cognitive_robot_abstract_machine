@@ -189,6 +189,34 @@ def test_failed_step_earns_less_if_it_needed_clairvoyance(
     assert score_with_optimum(scorer=scorer, report=report) == expected
 
 
+def test_failed_step_earns_more_the_more_commands_were_finished_before_it(
+    scorer: PlanRewardScorer,
+) -> None:
+    """
+    The reward rises from that of a plan that fails at once to that of a plan that runs
+    to its end but leaves a container open, and no further.
+    """
+    rewards = [
+        score_with_optimum(
+            scorer=scorer,
+            report=FailedStep(
+                step_index=5,
+                failure=FailureKind.WRONG_LOCATION,
+                reached_command_share=share,
+            ),
+        )
+        for share in (0.0, 0.5, 1.0)
+    ]
+
+    assert rewards == pytest.approx(
+        [
+            scorer.failed_step_reward,
+            (scorer.failed_step_reward + scorer.containers_left_open_reward) / 2,
+            scorer.containers_left_open_reward,
+        ]
+    )
+
+
 def test_the_intervals_of_the_reports_never_overlap(scorer: PlanRewardScorer) -> None:
     """
     Each kind of report scores above every kind that is worse, whatever the plan.

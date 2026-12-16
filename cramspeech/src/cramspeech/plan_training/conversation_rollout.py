@@ -145,6 +145,12 @@ class ConversationRolloutRunner:
     The most turns of queries before the model has to write the plan.
     """
 
+    oracle_writes_queries: bool = False
+    """
+    Whether a rollout starts after the queries and answers of the oracle, so that the
+    model writes only the plan.
+    """
+
     formatter: MultiTurnChatFormatter = field(default_factory=MultiTurnChatFormatter)
     """
     Writes the chat as the plan model reads it.
@@ -158,14 +164,21 @@ class ConversationRolloutRunner:
     def render_first_prompt(self, *, episode: TaskBundle) -> str:
         """
         :param episode: An episode.
-        :return: The chat with only the instruction, as the plan model reads it.
+        :return: The chat before the model writes anything, as the plan model reads it.
         """
         state = episode.drawn_instruction.state
         return self.formatter.render_prompt(
             instruction=episode.drawn_instruction.sentence,
             robot_location=state.robot_location,
-            exchanges=(),
+            exchanges=self.first_exchanges(episode=episode),
         )
+
+    def first_exchanges(self, *, episode: TaskBundle) -> tuple[QueryExchange, ...]:
+        """
+        :param episode: An episode.
+        :return: The queries and answers before the model writes anything.
+        """
+        return episode.conversation.exchanges if self.oracle_writes_queries else ()
 
     def roll_out(
         self, *, episodes: Sequence[TaskBundle], generator: TurnGenerator
@@ -212,6 +225,7 @@ class ConversationRolloutRunner:
             ),
             prompt_text=prompt_text,
             prompt_token_ids=self.tokenizer.encode_text(text=prompt_text),
+            exchanges=self.first_exchanges(episode=episode),
         )
 
     def continue_rollout(
@@ -237,9 +251,13 @@ class ConversationRolloutRunner:
                 plan_turn=turn,
             )
             return
-        if len(rollout.exchanges) == self.maximum_query_turn_count:
+        query_turn_count = len(rollout.exchanges)
+        if (
+            self.oracle_writes_queries
+            or query_turn_count == self.maximum_query_turn_count
+        ):
             rollout.conversation = QueryTurnLimitReached(
-                query_turn_count=self.maximum_query_turn_count
+                query_turn_count=query_turn_count
             )
             return
         rollout.exchanges += (
