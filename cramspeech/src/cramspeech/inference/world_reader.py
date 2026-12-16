@@ -232,35 +232,33 @@ class WorldGraphBuilder:
 
     def add_object(
         self, *, item_type: HouseholdItemType, place: PlaceNode, is_enclosed: bool
-    ) -> ObjectNode:
+    ) -> None:
         """
         :param item_type: The type of the object.
         :param place: The place the object is at.
         :param is_enclosed: Whether the place hides the object while it is closed.
-        :return: The added object.
         """
-        node = ObjectNode(
-            identifier=self.create_identifier(label=item_type.label),
-            label=item_type.label,
-            category_labels=item_type.category_labels,
-            place_identifier=place.identifier,
-            is_enclosed=is_enclosed,
+        self.objects.append(
+            ObjectNode(
+                identifier=self.create_identifier(label=item_type.label),
+                label=item_type.label,
+                category_labels=item_type.category_labels,
+                place_identifier=place.identifier,
+                is_enclosed=is_enclosed,
+            )
         )
-        self.objects.append(node)
-        return node
 
-    def add_held_object(self, *, item_type: HouseholdItemType) -> HouseholdItemNode:
+    def add_held_object(self, *, item_type: HouseholdItemType) -> None:
         """
         :param item_type: The type of an object in the hands of the robot.
-        :return: The added object.
         """
-        node = HouseholdItemNode(
-            identifier=self.create_identifier(label=item_type.label),
-            label=item_type.label,
-            category_labels=item_type.category_labels,
+        self.held_objects.append(
+            HouseholdItemNode(
+                identifier=self.create_identifier(label=item_type.label),
+                label=item_type.label,
+                category_labels=item_type.category_labels,
+            )
         )
-        self.held_objects.append(node)
-        return node
 
     def compute_digest(self) -> str:
         """
@@ -300,8 +298,7 @@ class WorldGraphBuilder:
 @dataclass(frozen=True, kw_only=True)
 class ReadWorld:
     """
-    What was read from a CRAM world, with the nodes its rooms, furniture and objects
-    became.
+    What was read from a CRAM world, with the places its rooms and furniture became.
     """
 
     builder: WorldGraphBuilder
@@ -318,32 +315,6 @@ class ReadWorld:
     """
     The place of each piece of furniture.
     """
-
-    object_nodes: dict[IsGraspable, HouseholdItemNode]
-    """
-    The node of each object, an :class:`~cramspeech.planning_core.world.ObjectNode`
-    unless the robot holds it.
-    """
-
-    @cached_property
-    def locations_by_identifier(self) -> dict[str, Room | HasRootBody]:
-        """
-        The room or the piece of furniture each identifier in a plan stands for.
-
-        The identifier of a floor stands for its room. A world without rooms has no
-        entry for the apartment it is read as.
-        """
-        rooms = {
-            identifier: room
-            for room, floor in self.floors.items()
-            if room is not None
-            for identifier in (floor.room_identifier, floor.identifier)
-        }
-        furniture = {
-            place.identifier: furniture
-            for furniture, place in self.furniture_places.items()
-        }
-        return rooms | furniture
 
     def to_world_graph(self, *, world_identifier: str) -> WorldGraph:
         """
@@ -532,27 +503,15 @@ class WorldGraphReader:
     def read_snapshot(self, *, world_identifier: str) -> WorldSnapshot:
         """
         :param world_identifier: The name of the world.
-        :return: The snapshot of :meth:`read_world`, see :meth:`create_snapshot`.
-        :raises UnknownRoomKind: If the world has a room of no known kind.
-        :raises NotExactlyOneRobot: If the world has no robot or several.
-        """
-        return self.create_snapshot(
-            read_world=self.read_world(), world_identifier=world_identifier
-        )
-
-    def create_snapshot(
-        self, *, read_world: ReadWorld, world_identifier: str
-    ) -> WorldSnapshot:
-        """
-        :param read_world: What this reader read from the world in its current state.
-        :param world_identifier: The name of the world.
         :return: The graph of the world in its current state, with the room the robot is
             in and the furniture that stands open.
+        :raises UnknownRoomKind: If the world has a room of no known kind.
         :raises NotExactlyOneRobot: If the world has no robot or several.
         """
         robots = self.world.get_semantic_annotations_by_type(AbstractRobot)
         if len(robots) != 1:
             raise NotExactlyOneRobot(robot_count=len(robots))
+        read_world = self.read_world()
         return WorldSnapshot(
             world_graph=read_world.to_world_graph(world_identifier=world_identifier),
             robot_location=read_world.floors[
@@ -599,28 +558,22 @@ class WorldGraphReader:
             )
             for furniture in self.furniture.values()
         }
-        object_nodes: dict[IsGraspable, HouseholdItemNode] = {}
         for item in self.objects:
             item_type = HouseholdItemType.from_annotation_class(
                 annotation_class=type(item)
             )
             if self.is_held(item=item):
-                object_nodes[item] = builder.add_held_object(item_type=item_type)
+                builder.add_held_object(item_type=item_type)
                 continue
             furniture = self.find_furniture(item=item)
             place = places.get(furniture) or floors[self.find_room(item=item)]
-            object_nodes[item] = builder.add_object(
+            builder.add_object(
                 item_type=item_type,
                 place=place,
                 is_enclosed=PlaceCapability.OPENABLE in place.capabilities
                 and furniture in self.find_enclosing_furniture(item=item),
             )
-        return ReadWorld(
-            builder=builder,
-            floors=floors,
-            furniture_places=places,
-            object_nodes=object_nodes,
-        )
+        return ReadWorld(builder=builder, floors=floors, furniture_places=places)
 
     def read_furniture_type(self, *, furniture: HasRootBody) -> HouseholdItemType:
         """

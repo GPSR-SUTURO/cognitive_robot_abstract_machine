@@ -28,7 +28,6 @@ from coraplex.plans.executors import (
     KinematicallySimulatedPlanExecutor,
     PhysicallySimulatedPlanExecutor,
     PlanExecutor,
-    PlanOutcome,
     SimulatedPlanExecutor,
 )
 from cramph.visualization import RvizVisualization, WorldVisualization
@@ -536,29 +535,11 @@ class RobotDemonstration(ABC):
         build_statechart: Callable[[StatechartContext], Statechart],
     ) -> None:
         """
-        Run one statechart against ``world``, see :meth:`attempt_statechart`.
-
-        :param world: The world the statechart runs in.
-        :param build_statechart: Builds the statechart in the executor's context.
-        :raises PlanFailure: If the statechart did not succeed.
-        """
-        self.attempt_statechart(
-            world=world, build_statechart=build_statechart
-        ).raise_if_failed()
-
-    def attempt_statechart(
-        self,
-        *,
-        world: World,
-        build_statechart: Callable[[StatechartContext], Statechart],
-    ) -> PlanOutcome:
-        """
         Run one statechart against ``world`` with a new executor, segmenting its events
         if :attr:`event_segmentation` asks for it.
 
         :param world: The world the statechart runs in.
         :param build_statechart: Builds the statechart in the executor's context.
-        :return: How the run ended.
         """
         executor = self.create_executor(world)
         statechart = build_statechart(executor.context)
@@ -567,9 +548,8 @@ class RobotDemonstration(ABC):
         )
         with event_segmentation:
             executor.compile(statechart=statechart)
-            outcome = executor.attempt()
+            executor.execute()
         executor.close()
-        return outcome
 
     def tear_down(self) -> None:
         """

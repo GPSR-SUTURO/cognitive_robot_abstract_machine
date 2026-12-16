@@ -225,37 +225,6 @@ def test_rooms_and_furniture_of_a_world_become_places() -> None:
     assert not graph.objects
 
 
-def test_identifiers_lead_back_to_what_they_were_read_from() -> None:
-    """
-    Every identifier of a room, a floor or a piece of furniture leads to the annotation
-    it was made from, and every object to its node.
-    """
-    world = create_furnished_world()
-    with world.modify_world():
-        apple = add_box(
-            world=world,
-            item_class=Apple,
-            name="apple",
-            center=(2, 0, 0.77),
-            size=(0.1, 0.1, 0.1),
-        )
-
-    read_world = WorldGraphReader(world=world).read_world()
-
-    graph = read_world.to_world_graph(world_identifier="furnished")
-    [kitchen] = world.get_semantic_annotations_by_type(Kitchen)
-    [island] = world.get_semantic_annotations_by_type(KitchenIsland)
-    locations = read_world.locations_by_identifier
-    assert locations.keys() == {
-        *graph.rooms_by_identifier,
-        *graph.places_by_identifier,
-    }
-    assert locations["kitchen_1"] is kitchen
-    assert locations["floor_1"] is kitchen
-    assert locations["kitchen_island_1"] is island
-    assert read_world.object_nodes == {apple: graph.objects[0]}
-
-
 @pytest.mark.parametrize(
     ("center", "expected_place", "is_enclosed"),
     [

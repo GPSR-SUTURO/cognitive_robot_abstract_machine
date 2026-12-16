@@ -154,19 +154,6 @@ class ReachabilityLocation(CostmapLocation):
             if np.linalg.norm(offset) <= arm_length:
                 yield candidate
 
-    def restrict_to_free_floor(self, *, obstacle_clearance: float) -> NavigableLocation:
-        """
-        :param obstacle_clearance: How much further than its radius the base keeps away
-            from obstacles, in meters.
-        :return: The poses of this location at which the base stands on the free floor.
-        """
-        return NavigableLocation(
-            location=self,
-            context=self.context,
-            floors=self.context.world.get_semantic_annotations_by_type(Floor),
-            obstacle_clearance=obstacle_clearance,
-        )
-
 
 @dataclass
 class VisibilityLocation(CostmapLocation):
