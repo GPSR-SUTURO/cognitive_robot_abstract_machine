@@ -3,11 +3,13 @@
 # github.com/RoboCupAtHome/CommandGenerator at fa8b9ad.
 #
 # A text names its slots in braces. {FOLLOWUP:key} is the text of a follow-up from
-# followup_choices[key], {art} the article of the word after it. Every other slot is
+# followup_choices[key], {art} the article of the word after it, and {objArt} the article
+# of an object to fetch, which everyday speech also calls "the". Every other slot is
 # either a word list below, or filled by the meanings of its part from the world:
 #   object       an object some words name, at a location, which later parts act on
 #   person       a person some words name, at a location, whom later parts act on
 #   go_to        the location the next object or person of the command is at
+#   arrive       a location the robot ends at, without anything else to do there
 #   operator     the location of the person who speaks the command
 #   count_objects, count_people, compare_objects, find_out   leave a result to tell
 #   tell, deliver, place, throw_away, escort                 add a fact to the goal
@@ -88,7 +90,7 @@ templates:
     meanings:
       - {kind: go_to, location: loc_room}
   takeObjFromPlcmt:
-    text: "{takeVerb} {art} {obj_singCat} {fromLocPrep} the {plcmtLoc} and {FOLLOWUP:hasObj}"
+    text: "{takeVerb} {objArt} {obj_singCat} {fromLocPrep} the {plcmtLoc} and {FOLLOWUP:hasObj}"
     meanings:
       - {kind: object, object_words: obj_singCat, location: plcmtLoc}
   findPrsInRoom:
@@ -96,7 +98,7 @@ templates:
     meanings:
       - {kind: person, person_words: gestPers_posePers, location: room}
   findObjInRoom:
-    text: "{findVerb} {art} {obj_singCat} {inLocPrep} the {room} then {FOLLOWUP:foundObj}"
+    text: "{findVerb} {objArt} {obj_singCat} {inLocPrep} the {room} then {FOLLOWUP:foundObj}"
     meanings:
       - {kind: object, object_words: obj_singCat, location: room}
   meetPrsAtBeac:
@@ -150,7 +152,7 @@ templates:
       - {kind: person, person_words: colorClothe, location: loc}
       - {kind: escort, action: guide, destination: loc_room}
   bringMeObjFromPlcmt:
-    text: "{bringVerb} me {art} {obj} {fromLocPrep} the {plcmtLoc}"
+    text: "{bringVerb} me {objArt} {obj} {fromLocPrep} the {plcmtLoc}"
     meanings:
       - {kind: object, object_words: obj, location: plcmtLoc}
       - {kind: deliver, recipient: operator}
@@ -193,7 +195,7 @@ templates:
 
 followups:
   findObj:
-    text: "{findVerb} {art} {obj_singCat} and {FOLLOWUP:foundObj}"
+    text: "{findVerb} {objArt} {obj_singCat} and {FOLLOWUP:foundObj}"
     meanings:
       - {kind: object, object_words: obj_singCat, location: here}
   findPrs:
@@ -290,6 +292,14 @@ egpsr_templates:
       - {kind: object, object_words: object, location: room, on_floor: true}
       - {kind: throw_away}
 
+# The commands that only send the robot somewhere, which the official generator does not
+# know either.
+navigation_templates:
+  goToPlace:
+    text: "{goVerb} {toLocPrep} the {loc_room}"
+    meanings:
+      - {kind: arrive, location: loc_room}
+
 # The commands of a household, which the official generator does not know. They are
 # written with the word lists above, and stand alone or follow the other commands.
 household_templates:
@@ -302,15 +312,20 @@ household_templates:
     meanings:
       - {kind: container, location: container, is_open: false}
   bringMeObj:
-    text: "{bringVerb} me {art} {obj}"
+    text: "{bringVerb} me {objArt} {obj}"
     meanings:
       - {kind: unlocated_object, object_words: obj}
       - {kind: deliver, recipient: operator}
   putObjOnPlcmt:
-    text: "{placeVerb} {art} {obj} {onLocPrep} the {plcmtLoc}"
+    text: "{placeVerb} {objArt} {obj} {onLocPrep} the {plcmtLoc}"
     meanings:
       - {kind: unlocated_object, object_words: obj}
       - {kind: place, location: plcmtLoc}
+  putObjInContainer:
+    text: "{placeVerb} {objArt} {obj} {inLocPrep} the {container}"
+    meanings:
+      - {kind: unlocated_object, object_words: obj}
+      - {kind: place, location: container}
   placeHeldObj:
     text: "{placeVerb} the {obj} you are holding {onLocPrep} the {plcmtLoc}"
     meanings:

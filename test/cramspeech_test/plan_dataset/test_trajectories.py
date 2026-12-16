@@ -88,6 +88,10 @@ APPLE_AND_DESK = {
     "sentence": "Find an apple on the side table, then go to the desk in the bedroom.",
     "plan_text": 'navigate(location="side_table_1")\nfind(object="apple")\n'
     'navigate(location="desk_1")',
+    "mentions": CommandVocabulary(
+        location_identifiers=frozenset({"side_table_1", "desk_1"}),
+        object_names=frozenset({"apple"}),
+    ),
 }
 
 
@@ -110,6 +114,7 @@ APPLE_AND_DESK = {
                     False,
                     [
                         EqlQuery.from_object_word(word="apple").eql,
+                        EqlQuery.from_place_words(place_word="side table").eql,
                         EqlQuery.from_place_words(place_word="desk").eql,
                     ],
                 )
@@ -119,13 +124,7 @@ APPLE_AND_DESK = {
         pytest.param(
             QueryStrategy.SPECIFIC,
             [
-                (
-                    False,
-                    [
-                        "an(entity(item).where(contains(item.names, 'apple'), "
-                        "contains(item.place.names, 'side table')))"
-                    ],
-                ),
+                (False, [EqlQuery.from_object_word(word="apple").eql]),
                 (
                     False,
                     [
@@ -199,6 +198,74 @@ def test_a_mistake_is_seen_by_the_model_but_neither_learned_nor_counted(
     )
 
 
+# %% the same questions for the same sentence
+@pytest.mark.parametrize("strategy", [QueryStrategy.ONE_BY_ONE, QueryStrategy.BATCHED])
+def test_what_is_asked_first_does_not_tell_where_the_object_is(
+    command_world: WorldGraph, strategy: QueryStrategy
+) -> None:
+    """
+    Nobody knows before the first answer whether the map shows the apple on the side
+    table, so the first turn is the same where it does and where it does not.
+
+    One by one, the side table is asked for only after an answer that does not name it.
+    """
+    apple_query = EqlQuery.from_object_word(word="apple").eql
+    side_table_query = EqlQuery.from_place_words(place_word="side table").eql
+    without_apple = replace(
+        command_world,
+        objects=tuple(item for item in command_world.objects if item.label != "apple"),
+    )
+    mapped, unmapped = (
+        [
+            queries
+            for _, queries in turns_of(
+                conversation=converse(
+                    world_graph=world_graph,
+                    strategy=strategy,
+                    sentence="Find an apple on the side table.",
+                    plan_text='navigate(location="side_table_1")\nfind(object="apple")',
+                    mentions=CommandVocabulary(
+                        location_identifiers=frozenset({"side_table_1"}),
+                        object_names=frozenset({"apple"}),
+                    ),
+                )
+            )
+        ]
+        for world_graph in (command_world, without_apple)
+    )
+
+    assert (mapped, unmapped) == {
+        QueryStrategy.ONE_BY_ONE: (
+            [[apple_query]],
+            [[apple_query], [side_table_query]],
+        ),
+        QueryStrategy.BATCHED: (
+            [[apple_query, side_table_query]],
+            [[apple_query, side_table_query]],
+        ),
+    }[strategy]
+
+
+def test_every_room_the_sentence_names_is_asked_for(command_world: WorldGraph) -> None:
+    """
+    The plan skips the drive to the kitchen because the robot stands at the side table
+    in it, which only the answer about the kitchen says.
+    """
+    conversation = converse(
+        world_graph=command_world,
+        strategy=QueryStrategy.ONE_BY_ONE,
+        sentence="Find the waving person in the kitchen.",
+        plan_text='find(person="waving person")',
+        robot_location="side_table_1",
+        mentions=CommandVocabulary(location_identifiers=frozenset({"kitchen_1"})),
+    )
+
+    assert turns_of(conversation=conversation) == [
+        (False, [EqlQuery.from_room_word(word="kitchen").eql])
+    ]
+    assert "side_table_1" in conversation.exchanges[0].responses[0]
+
+
 # %% words that were read
 @pytest.mark.parametrize(
     ("sentence", "plan_text", "robot_location", "mentions", "expected_turns"),
@@ -233,8 +300,8 @@ def test_a_mistake_is_seen_by_the_model_but_neither_learned_nor_counted(
                 object_names=frozenset({"banana"}),
             ),
             [
-                [EqlQuery.from_place_words(place_word="desk").eql],
                 [EqlQuery.from_object_word(word="banana").eql],
+                [EqlQuery.from_place_words(place_word="desk").eql],
             ],
             id="a missing object is looked for before the robot says so",
         ),
@@ -259,7 +326,7 @@ def test_oracle_asks_only_with_words_it_has_read(
     """
     A word the instruction does not say is not asked for, a capability of a place is.
 
-    A refusal asks for the locations and for the missing object its command mentions.
+    A refusal asks for the missing object and for the locations its command mentions.
     """
     conversation = converse(
         world_graph=command_world,
@@ -294,25 +361,24 @@ def test_batched_turns_wait_for_what_the_instruction_cannot_say(
     waiting = converse(
         world_graph=world_graph,
         strategy=QueryStrategy.BATCHED,
-        sentence="Find an apple on the side table.",
+        sentence="Find an apple.",
         plan_text='navigate(location="side_table_1")\nfind(object="apple")\n'
         'navigate(location="desk_1")',
+        mentions=CommandVocabulary(
+            location_identifiers=frozenset({"side_table_1"}),
+            object_names=frozenset({"apple"}),
+        ),
     )
+    visited_places = ("side_table_1", "desk_1", "fridge_1", "sofa_1", "trash_can_1")
     many = converse(
         world_graph=command_world,
         strategy=QueryStrategy.BATCHED,
         sentence="Visit the side table, the desk, the fridge, the sofa and the "
         "trash can.",
         plan_text="\n".join(
-            f'navigate(location="{place}")'
-            for place in (
-                "side_table_1",
-                "desk_1",
-                "fridge_1",
-                "sofa_1",
-                "trash_can_1",
-            )
+            f'navigate(location="{place}")' for place in visited_places
         ),
+        mentions=CommandVocabulary(location_identifiers=frozenset(visited_places)),
     )
 
     assert [queries for _, queries in turns_of(conversation=waiting)] == [
@@ -340,6 +406,7 @@ def test_oracle_asks_once_for_the_object_it_frees_its_hand_for(
         plan_text='navigate(location="side_table_1")\n'
         'place(object="cup_9", location="side_table_1")\npick_up(object="apple")',
         robot_location=robot_location,
+        mentions=CommandVocabulary(object_names=frozenset({"apple"})),
     )
 
     assert turns_of(conversation=conversation) == [

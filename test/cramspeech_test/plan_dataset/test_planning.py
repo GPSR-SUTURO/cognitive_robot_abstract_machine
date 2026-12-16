@@ -715,6 +715,42 @@ def test_failing_step_is_named_by_its_position_in_the_whole_plan(
     assert report == FailedStep(step_index=2, failure=FailureKind.WRONG_LOCATION)
 
 
+def test_failing_step_counts_the_commands_the_plan_finished_before_it(
+    plan_verifier: PlanVerifier,
+    allowed_identifiers: frozenset[str],
+    start_state: SymbolicState,
+) -> None:
+    """
+    The plan reaches the goal of its first command and fails in the second of two.
+
+    The goal of a command that the plan did not finish does not count, even if it holds.
+    """
+    at_table, at_desk = (
+        command_goal((robot_at(place),)) for place in ("side_table_1", "desk_1")
+    )
+    failing_step = 'open(location="fridge_1")'
+
+    finished, unfinished = (
+        plan_verifier.verify_plan(
+            plan_text=write_plan(*lines),
+            goal=instruction_goal(at_table, at_desk),
+            state=start_state,
+            allowed_identifiers=allowed_identifiers,
+        )
+        for lines in (
+            (*fetch_apple(), "", failing_step),
+            (*fetch_apple(), failing_step),
+        )
+    )
+
+    assert finished == FailedStep(
+        step_index=2, failure=FailureKind.WRONG_LOCATION, reached_command_share=0.5
+    )
+    assert unfinished == FailedStep(
+        step_index=2, failure=FailureKind.WRONG_LOCATION, reached_command_share=0.0
+    )
+
+
 @pytest.mark.parametrize(
     ("goal_atoms", "lines", "open_at_start", "left_open", "is_reached"),
     [

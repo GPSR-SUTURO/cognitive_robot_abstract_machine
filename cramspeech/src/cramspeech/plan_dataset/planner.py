@@ -14,7 +14,7 @@ from krrood.adapters.json_serializer import (
     SubclassJSONSerializer,
 )
 from krrood.patterns.classproperty import classproperty
-from typing_extensions import Any, Iterator, Self
+from typing_extensions import Any, Iterator, Self, Sequence
 
 from cramspeech.plan_dataset.actions import (
     ActionDefinition,
@@ -567,6 +567,19 @@ class InstructionGoal:
             if isinstance(atom, ContainerStateGoal) and atom.is_open
         )
 
+    def count_reached_commands(
+        self, *, command_states: Sequence[tuple[SymbolicState, ...]]
+    ) -> int:
+        """
+        :param command_states: For each command a plan finished, in order, the moments
+            :meth:`CommandGoal.is_reached_by` takes.
+        :return: How many of them reached their goal.
+        """
+        return sum(
+            command.is_reached_by(states=states)
+            for command, states in zip(self.commands, command_states)
+        )
+
 
 # %% verification
 @dataclass(frozen=True, kw_only=True)
@@ -602,6 +615,12 @@ class FailedStep(VerificationReport):
     failure: FailureKind
     """
     Why the step cannot run.
+    """
+
+    reached_command_share: float = 0.0
+    """
+    The share of all commands that the plan finished before the step and whose goal it
+    reached.
     """
 
 
@@ -671,11 +690,13 @@ class PlanVerifier:
         self,
         *,
         plan: InstructionPlan,
+        goal: InstructionGoal,
         state: SymbolicState,
         allowed_identifiers: frozenset[str],
     ) -> tuple[tuple[SymbolicState, ...], ...] | FailedStep:
         """
         :param plan: The plan to run.
+        :param goal: What the instruction asks for.
         :param state: The moment before the first step.
         :param allowed_identifiers: The identifiers the plan may name, the operator
             included.
@@ -693,7 +714,14 @@ class PlanVerifier:
                     allowed_identifiers=allowed_identifiers,
                 )
                 if isinstance(outcome, FailureKind):
-                    return FailedStep(step_index=step_index, failure=outcome)
+                    return FailedStep(
+                        step_index=step_index,
+                        failure=outcome,
+                        reached_command_share=goal.count_reached_commands(
+                            command_states=command_states
+                        )
+                        / len(goal.commands),
+                    )
                 states.append(outcome)
                 step_index += 1
             command_states.append(tuple(states))
@@ -720,7 +748,7 @@ class PlanVerifier:
         if isinstance(plan, PlanLanguageError):
             return UnreadablePlan(error=plan)
         command_states = self.replay_commands(
-            plan=plan, state=state, allowed_identifiers=allowed_identifiers
+            plan=plan, goal=goal, state=state, allowed_identifiers=allowed_identifiers
         )
         if isinstance(command_states, FailedStep):
             return command_states
@@ -733,9 +761,8 @@ class PlanVerifier:
             return ContainersLeftOpen(container_identifiers=left_open)
         return CompletedPlan(
             step_count=len(plan.steps),
-            reached_command_count=sum(
-                command_goal.is_reached_by(states=states)
-                for command_goal, states in zip(goal.commands, command_states)
+            reached_command_count=goal.count_reached_commands(
+                command_states=command_states
             ),
             command_count=len(goal.commands),
         )

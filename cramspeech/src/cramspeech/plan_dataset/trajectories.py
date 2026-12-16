@@ -21,15 +21,8 @@ from cramspeech.planning_core.conversation import (
 )
 from cramspeech.planning_core.eql import EqlQuery, QueryVariable, WorldQueryEngine
 from cramspeech.planning_core.plan_language import (
-    FindObjectStep,
-    NavigateToLocationStep,
-    NavigateToPersonStep,
-    PickUpStep,
-    PlaceStep,
     PlanKeyword,
     PlanStep,
-    SayStep,
-    SayToken,
 )
 from cramspeech.planning_core.world import PlaceCapability, PlaceNode, WorldGraph
 
@@ -52,7 +45,7 @@ class QueryStrategy(StrEnum):
 
     SPECIFIC = "specific"
     """
-    One query per turn, with every condition the instruction gives for the lookup.
+    One query per turn, which asks for a place in the room the instruction names.
     """
 
     RECOVERING = "recovering"
@@ -91,16 +84,6 @@ class QueryPath(StrEnum):
     The names of an object.
     """
 
-    ITEM_PLACE_NAMES = "item.place.names"
-    """
-    The names of the place of an object.
-    """
-
-    ITEM_ROOM_NAMES = "item.room.names"
-    """
-    The names of the room of an object.
-    """
-
 
 # %% queries
 @dataclass(frozen=True, kw_only=True)
@@ -126,17 +109,28 @@ class QueryTest:
         """
         return f"contains({self.path}, '{self.word}')"
 
+    def first_position_in(self, *, text: str) -> int:
+        """
+        :param text: A text in lower case.
+        :return: Where the text first holds the word or its plural, or the length of the
+            text if it holds neither.
+        """
+        positions = (
+            text.find(form.casefold()) for form in (self.word, ensure_plural(self.word))
+        )
+        return min(
+            (position for position in positions if position >= 0), default=len(text)
+        )
+
     def is_read_in(self, *, text: str) -> bool:
         """
         :param text: Everything the model has read, in lower case.
         :return: Whether the word or its plural is in the text. A capability is part of
             the tool and needs no reading.
         """
-        return (
-            self.path is QueryPath.PLACE_CAPABILITIES
-            or self.word.casefold() in text
-            or ensure_plural(self.word).casefold() in text
-        )
+        return self.path is QueryPath.PLACE_CAPABILITIES or self.first_position_in(
+            text=text
+        ) < len(text)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -198,7 +192,7 @@ class CandidateQuery:
 @dataclass(frozen=True, kw_only=True)
 class Lookup:
     """
-    Something the oracle has to find out before the plan names it.
+    Something the oracle has to find out before it plans.
     """
 
     candidates: tuple[CandidateQuery, ...]
@@ -208,7 +202,8 @@ class Lookup:
 
     location: str | None = None
     """
-    The room or place the answer has to name, or none if any answer does.
+    The room or place an answer has to name, or none if the first query has to be asked
+    whatever its answer is.
     """
 
 
@@ -216,8 +211,9 @@ class Lookup:
 @dataclass(kw_only=True)
 class OracleTrajectoryBuilder:
     """
-    Writes the conversation of a model that knows the plan and asks for each location
-    of it before the plan names it, with words it has read.
+    Writes the conversation of a model that first asks for everything the instruction
+    names, whatever the map shows, and then for what else the plan names, with words it
+    has read.
     """
 
     world_graph: WorldGraph
@@ -245,16 +241,17 @@ class OracleTrajectoryBuilder:
     ) -> PlanningConversation:
         """
         :param drawn_instruction: An instruction about the world, with its plan.
-        :return: The queries of the strategy for each location the plan names that no
-            earlier answer named, and for what a refusal needs, and then the plan.
+        :return: The queries of the strategy for what the instruction names, then for
+            each location of the plan that no earlier answer named, and then the plan.
         """
         state = drawn_instruction.state
         engine = WorldQueryEngine.from_snapshot(
             snapshot=state.to_believed_snapshot(world_graph=self.world_graph)
         )
-        if self.is_openable(location=state.robot_location):
-            engine.revealed_location_identifiers.discard(state.robot_location)
-        lookups = self.collect_lookups(drawn_instruction=drawn_instruction)
+        engine.revealed_location_identifiers.discard(state.robot_location)
+        sentence = drawn_instruction.sentence.casefold()
+        mentioned = self.look_up_mentions(drawn_instruction=drawn_instruction)
+        planned = self.look_up_plan_locations(drawn_instruction=drawn_instruction)
         exchanges: list[QueryExchange] = []
         asked: list[CandidateQuery] = []
         while True:
@@ -270,13 +267,9 @@ class OracleTrajectoryBuilder:
                 ]
             ).casefold()
             candidates = self.choose_candidates(
-                lookups=[
-                    lookup
-                    for lookup in lookups
-                    if not self.is_answered(lookup=lookup, engine=engine, asked=asked)
-                ],
-                engine=engine,
-                text=text,
+                lookups=mentioned, engine=engine, asked=asked, text=sentence
+            ) or self.choose_candidates(
+                lookups=planned, engine=engine, asked=asked, text=text
             )
             if not candidates:
                 break
@@ -305,52 +298,44 @@ class OracleTrajectoryBuilder:
         )
 
     # %% what to find out
-    def collect_lookups(self, *, drawn_instruction: DrawnInstruction) -> list[Lookup]:
+    def look_up_mentions(self, *, drawn_instruction: DrawnInstruction) -> list[Lookup]:
         """
         :param drawn_instruction: An instruction about the world, with its plan.
-        :return: For each command, the locations its steps name in order, and where its
-            plan refuses, the locations its words mention and for a missing object each
-            of its words. Where the plan first puts down what the robot holds, also the
-            object it takes instead, since only an answer about objects names the held one.
+        :return: The lookup of each object, room and place the sentence names, in its
+            order and whatever the map shows. Only an answer about objects names the
+            held one, and only one about a room names every place in it.
         """
-        lookups = []
-        commands = zip(
-            drawn_instruction.plan.commands,
-            drawn_instruction.command_mentions,
-            strict=True,
+        sentence = drawn_instruction.sentence.casefold()
+        mentions = drawn_instruction.command_mentions
+        object_names = set().union(*(mention.object_names for mention in mentions))
+        locations = set().union(*(mention.location_identifiers for mention in mentions))
+        lookups = [
+            *(self.ask_for_object(word=word) for word in sorted(object_names)),
+            *(self.locate_by_name(location=location) for location in sorted(locations)),
+        ]
+        return sorted(
+            lookups,
+            key=lambda lookup: (
+                lookup.candidates[0].tests[0].first_position_in(text=sentence)
+            ),
         )
-        for command_plan, mentions in commands:
-            steps = command_plan.steps
-            for index, step in enumerate(steps):
-                object_word = self.searched_object_word(later_steps=steps[index + 1 :])
-                lookups += [
-                    self.locate(location=location, object_word=object_word)
-                    for location in self.location_identifiers(step=step)
-                ]
-                if (
-                    isinstance(step, PlaceStep)
-                    and step.item_name == drawn_instruction.state.held_object_identifier
-                ):
-                    [taken_object, *_] = [
-                        later_step
-                        for later_step in steps[index + 1 :]
-                        if isinstance(later_step, PickUpStep)
-                    ]
-                    lookups.append(
-                        self.ask_for_object(word=self.object_word(step=taken_object))
-                    )
-            refusals = {step.text for step in steps if isinstance(step, SayStep)}
-            if refusals & {SayToken.NOT_FOUND, SayToken.CANNOT_DO}:
-                lookups += [
-                    self.locate(location=location, object_word=None)
-                    for location in sorted(mentions.location_identifiers)
-                ]
-            if SayToken.NOT_FOUND in refusals:
-                lookups += [
-                    self.ask_for_object(word=word)
-                    for word in sorted(mentions.object_names)
-                ]
-        return lookups
+
+    def look_up_plan_locations(
+        self, *, drawn_instruction: DrawnInstruction
+    ) -> list[Lookup]:
+        """
+        :param drawn_instruction: An instruction about the world, with its plan.
+        :return: The lookup of each location the plan names, in its order, without the
+            one the robot stands at unless it opens.
+        """
+        robot_location = drawn_instruction.state.robot_location
+        return [
+            self.locate(location=location)
+            for command_plan in drawn_instruction.plan.commands
+            for step in command_plan.steps
+            for location in self.location_identifiers(step=step)
+            if location != robot_location or self.is_openable(location=location)
+        ]
 
     @staticmethod
     def ask_for_object(*, word: str) -> Lookup:
@@ -379,28 +364,6 @@ class OracleTrajectoryBuilder:
             if keyword in (PlanKeyword.LOCATION, PlanKeyword.DESTINATION)
         )
 
-    def searched_object_word(self, *, later_steps: Sequence[PlanStep]) -> str | None:
-        """
-        :param later_steps: The steps after a step that names a location.
-        :return: The type of the first object the plan finds or takes before the robot
-            moves on, or none.
-        """
-        for step in later_steps:
-            if isinstance(step, (NavigateToLocationStep, NavigateToPersonStep)):
-                return None
-            if not isinstance(step, (FindObjectStep, PickUpStep)):
-                continue
-            return self.object_word(step=step)
-        return None
-
-    def object_word(self, *, step: FindObjectStep | PickUpStep) -> str:
-        """
-        :param step: A step that finds or takes an object.
-        :return: The type of the object, or the words the step names it by.
-        """
-        item = self.world_graph.objects_by_identifier.get(step.item_name)
-        return step.item_name if item is None else item.label
-
     def is_openable(self, *, location: str) -> bool:
         """
         :param location: A room or place.
@@ -413,72 +376,58 @@ class OracleTrajectoryBuilder:
         )
 
     # %% how to ask
-    def locate(self, *, location: str, object_word: str | None) -> Lookup:
+    def locate_by_name(self, *, location: str) -> Lookup:
         """
-        :param location: A room or place the plan names.
-        :param object_word: The type of the object the plan looks for there, if any.
-        :return: The lookup of the location, whose candidates run from the object and
-            the names of the location to the capabilities of a place and last to every
-            room. With the specific strategy, the candidates with the conditions of
-            the instruction come first.
+        :param location: A room or place the instruction names.
+        :return: The query for a room of its kind, which is always asked, or the queries
+            that name the place, of which the specific strategy prefers the one that
+            also names its room.
         """
         graph = self.world_graph
         if location in graph.rooms_by_identifier:
             kind = graph.rooms_by_identifier[location].kind
-            object_context = QueryTest(path=QueryPath.ITEM_ROOM_NAMES, word=kind)
-            named = [
-                CandidateQuery(
-                    variable=QueryVariable.ROOM,
-                    tests=(QueryTest(path=QueryPath.ROOM_NAMES, word=kind),),
-                )
-            ]
-            specific_named = []
-            capabilities = []
-        else:
-            place = graph.places_by_identifier[location]
-            kind = graph.rooms_by_identifier[place.room_identifier].kind
-            object_context = QueryTest(
-                path=QueryPath.ITEM_PLACE_NAMES, word=place.label
+            test = QueryTest(path=QueryPath.ROOM_NAMES, word=kind)
+            return Lookup(
+                candidates=(CandidateQuery(variable=QueryVariable.ROOM, tests=(test,)),)
             )
-            label = QueryTest(path=QueryPath.PLACE_NAMES, word=place.label)
-            room = QueryTest(path=QueryPath.PLACE_ROOM_NAMES, word=kind)
-            named = [
+        place = graph.places_by_identifier[location]
+        kind = graph.rooms_by_identifier[place.room_identifier].kind
+        label = QueryTest(path=QueryPath.PLACE_NAMES, word=place.label)
+        room = QueryTest(path=QueryPath.PLACE_ROOM_NAMES, word=kind)
+        conditions = [(label,), (label, room)]
+        if self.strategy is QueryStrategy.SPECIFIC:
+            conditions.reverse()
+        return Lookup(
+            location=location,
+            candidates=tuple(
                 CandidateQuery(variable=QueryVariable.PLACE, tests=tests)
-                for tests in ((label,), (label, room))
-            ]
-            specific_named = named[1:]
-            capabilities = [
-                CandidateQuery(
-                    variable=QueryVariable.PLACE,
-                    tests=(
-                        QueryTest(path=QueryPath.PLACE_CAPABILITIES, word=capability),
-                    ),
-                )
-                for capability in self.selective_capabilities(place=place)
-            ]
-        object_queries, specific_object_queries = [], []
-        if object_word is not None:
-            object_test = QueryTest(path=QueryPath.ITEM_NAMES, word=object_word)
-            object_queries = [
-                CandidateQuery(variable=QueryVariable.ITEM, tests=(object_test,))
-            ]
-            specific_object_queries = [
-                CandidateQuery(
-                    variable=QueryVariable.ITEM, tests=(object_test, object_context)
-                )
-            ]
-        specific = (
-            [*specific_object_queries, *specific_named]
-            if self.strategy is QueryStrategy.SPECIFIC
-            else []
+                for tests in conditions
+            ),
         )
+
+    def locate(self, *, location: str) -> Lookup:
+        """
+        :param location: A room or place the plan names.
+        :return: The lookup of the location, whose candidates run from its names to the
+            capabilities of a place and last to every room.
+        """
+        place = self.world_graph.places_by_identifier.get(location)
+        capabilities = [] if place is None else self.selective_capabilities(place=place)
         return Lookup(
             location=location,
             candidates=(
-                *specific,
-                *object_queries,
-                *named,
-                *capabilities,
+                *self.locate_by_name(location=location).candidates,
+                *(
+                    CandidateQuery(
+                        variable=QueryVariable.PLACE,
+                        tests=(
+                            QueryTest(
+                                path=QueryPath.PLACE_CAPABILITIES, word=capability
+                            ),
+                        ),
+                    )
+                    for capability in capabilities
+                ),
                 CandidateQuery(variable=QueryVariable.ROOM),
             ),
         )
@@ -511,25 +460,30 @@ class OracleTrajectoryBuilder:
         :param lookup: Something to find out.
         :param engine: The query tool of the conversation.
         :param asked: The queries asked so far.
-        :return: Whether an answer named the location, or a query has asked for the
-            word.
+        :return: Whether an answer named the location, or the query was asked that has to
+            be asked anyway.
         """
-        if lookup.location is not None:
-            return lookup.location in engine.revealed_location_identifiers
-        word = lookup.candidates[0].tests[0].word
-        return any(test.word == word for query in asked for test in query.tests)
+        if lookup.location is None:
+            return lookup.candidates[0] in asked
+        return lookup.location in engine.revealed_location_identifiers
 
     def choose_candidates(
-        self, *, lookups: Sequence[Lookup], engine: WorldQueryEngine, text: str
+        self,
+        *,
+        lookups: Sequence[Lookup],
+        engine: WorldQueryEngine,
+        asked: Sequence[CandidateQuery],
+        text: str,
     ) -> list[CandidateQuery]:
         """
-        :param lookups: What is still to find out, in order.
+        :param lookups: What to find out, in order.
         :param engine: The query tool of the conversation.
-        :param text: Everything the model has read so far, in lower case.
-        :return: The queries of the next turn: one, or with the batched strategy as
-            many as the instruction alone allows, the query for every room only where
-            nothing else can be asked. For each lookup the first query whose words
-            were read and whose answer names the location.
+        :param asked: The queries asked so far.
+        :param text: What the words of the queries may come from, in lower case.
+        :return: The queries of the next turn: one, or with the batched strategy one for
+            each open lookup, the query for every room only where nothing else can be
+            asked. For each lookup the first query whose words were read and whose
+            answer names the location.
         """
         limit = (
             self.maximum_turn_query_count
@@ -540,11 +494,10 @@ class OracleTrajectoryBuilder:
             (self.strategy is not QueryStrategy.BATCHED, True)
         ):
             chosen: list[CandidateQuery] = []
-            named: set[str] = set()
             for lookup in lookups:
                 if len(chosen) == limit:
                     break
-                if lookup.location in named:
+                if self.is_answered(lookup=lookup, engine=engine, asked=asked):
                     continue
                 for candidate in lookup.candidates:
                     if not (
@@ -552,13 +505,15 @@ class OracleTrajectoryBuilder:
                         and candidate.is_read_in(text=text)
                     ):
                         continue
-                    locations = engine.answer_query(
-                        query=candidate.query
-                    ).location_identifiers
-                    if lookup.location is None or lookup.location in locations:
+                    if (
+                        lookup.location is None
+                        or lookup.location
+                        in engine.answer_query(
+                            query=candidate.query
+                        ).location_identifiers
+                    ):
                         if candidate not in chosen:
                             chosen.append(candidate)
-                        named |= locations
                         break
             if chosen:
                 return chosen

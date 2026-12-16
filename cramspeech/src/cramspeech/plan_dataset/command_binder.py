@@ -56,6 +56,7 @@ from cramspeech.plan_dataset.planner import (
     ObjectMovedGoal,
     NestedTupleJSONSerializer,
     PlanVerifier,
+    RobotAtGoal,
 )
 from cramspeech.plan_dataset.simulation import (
     BeliefOracle,
@@ -126,16 +127,20 @@ class BoundCommand:
     def compose(self, *, second: BoundCommand) -> BoundCommand | None:
         """
         :param second: The command the operator says after this one.
-        :return: The command that asks for both at once, whose path lists the paths of
-            both, or none if either has two stages.
+        :return: The command that asks for both, whose path lists the paths of both, or
+            none if either has two stages. Both are done in any order, unless one only
+            asks the robot to go somewhere.
         """
         if len(self.goal.stages) > 1 or len(second.goal.stages) > 1:
             return None
+        stages = (*self.goal.stages, *second.goal.stages)
+        if not any(isinstance(atom, RobotAtGoal) for stage in stages for atom in stage):
+            stages = (tuple(atom for stage in stages for atom in stage),)
         return BoundCommand(
             path=(*self.path, *second.path),
             sentence=f"{self.sentence} and {second.sentence}",
             goal=CommandGoal(
-                stages=((*self.goal.stages[0], *second.goal.stages[0]),),
+                stages=stages,
                 assumed_objects=(
                     *self.goal.assumed_objects,
                     *second.goal.assumed_objects,
@@ -315,17 +320,31 @@ class CommandBinder:
         :param words: The words for the objects the sentence names there.
         :return: Whether the location and the words single out one room: always for a
             location that :attr:`spoken_locations` holds, and for a room of a repeated
-            kind only if no other room of its kind shows objects for the words.
+            kind only if of the rooms of its kind it alone has objects for the words, in
+            the world and on the map.
         """
         if location not in self.rooms_of_repeated_kind:
             return True
-        return not any(
-            self.engine.perceive_objects(
-                state=self.seen_from(location_identifier=other.identifier), words=words
+        same_kind_identifiers = {
+            room.identifier
+            for room in self.rooms_of_repeated_kind
+            if room.words == location.words
+        }
+        real_room_identifiers = {
+            identifier
+            for identifier in same_kind_identifiers
+            if self.engine.perceive_objects(
+                state=self.seen_from(location_identifier=identifier), words=words
             )
-            for other in self.rooms_of_repeated_kind
-            if other.words == location.words and other != location
-        )
+        }
+        believed_places = self.state.believed_object_places
+        mapped_room_identifiers = same_kind_identifiers & {
+            self.world_graph.places_by_identifier[
+                believed_places[item.identifier].location_identifier
+            ].room_identifier
+            for item in self.named_objects(words=words, places=believed_places)
+        }
+        return real_room_identifiers == mapped_room_identifiers == {location.identifier}
 
     @cached_property
     def spoken_locations_by_identifier(self) -> dict[str, SpokenLocation]:
@@ -902,6 +921,11 @@ class CommandBinder:
             return followup_text
         if slot == TemplateSlot.ARTICLE:
             return match[0]
+        if slot == TemplateSlot.OBJECT_ARTICLE:
+            is_definite = self.uses_everyday_words and (
+                self.random_number_generator.choice((True, False))
+            )
+            return "the" if is_definite else f"{{{TemplateSlot.ARTICLE}}}"
         if slot in slot_values:
             return slot_values[slot]
         return self.words_of_slot(slot=slot)
@@ -1195,8 +1219,9 @@ class InstructionDrawer:
 
     family_shares: dict[CommandFamily, float] = field(
         default_factory=lambda: {
-            CommandFamily.GPSR: 0.70,
-            CommandFamily.HOUSEHOLD: 0.22,
+            CommandFamily.GPSR: 0.63,
+            CommandFamily.HOUSEHOLD: 0.24,
+            CommandFamily.NAVIGATION: 0.05,
             CommandFamily.EGPSR: 0.08,
         }
     )
@@ -1204,10 +1229,22 @@ class InstructionDrawer:
     The share of all commands each family gets, split evenly over its paths.
     """
 
-    clean_map_share: float = 0.30
+    situation_shares: dict[SituationKind, float] = field(
+        default_factory=lambda: {
+            SituationKind.CLEAN_MAP: 0.35,
+            SituationKind.STALE_OBJECT_LOCATION: 0.12,
+            SituationKind.UNMAPPED_OBJECT: 0.12,
+            SituationKind.UNFULFILLABLE_TARGET: 0.12,
+            SituationKind.OPEN_CONTAINER: 0.12,
+            SituationKind.OCCUPIED_HAND: 0.12,
+            SituationKind.ROBOT_HOLDING_OBJECT: 0.05,
+        }
+    )
     """
-    The share of instructions on a clean map, where the other situations split the rest
-    evenly.
+    The share of instructions in each situation.
+
+    The one where the robot holds what the sentence is about is rarest, since only a few
+    kinds of command fit it.
     """
 
     @cached_property
@@ -1215,17 +1252,7 @@ class InstructionDrawer:
         """
         How often each situation was drawn.
         """
-        other_share = (1 - self.clean_map_share) / (len(SituationKind) - 1)
-        return ChoiceBalance(
-            shares={
-                kind: (
-                    self.clean_map_share
-                    if kind is SituationKind.CLEAN_MAP
-                    else other_share
-                )
-                for kind in SituationKind
-            }
-        )
+        return ChoiceBalance(shares=self.situation_shares)
 
     @cached_property
     def query_free_balance(self) -> ChoiceBalance[bool]:
@@ -1496,9 +1523,10 @@ class InstructionDrawer:
         """
         :param world_graph: The world of the instruction.
         :param is_query_free: Whether the instruction names nothing a planner looks up.
-        :return: The first moment of an episode, with the robot, the operator and the
-            guests somewhere, on a clean map if the instruction is query-free, else in
-            the rarest situation that the world allows.
+        :return: The first moment of an episode, with the robot, the guests and the
+            operator somewhere, of whom the robot does not know where the operator is,
+            on a clean map if the instruction is query-free, else in the rarest
+            situation that the world allows.
         """
         locations = [
             *(room.identifier for room in world_graph.rooms),
@@ -1513,7 +1541,7 @@ class InstructionDrawer:
                 world_graph=world_graph,
                 robot_location=self.random_number_generator.choice(locations),
                 operator_location=self.random_number_generator.choice(locations),
-            ),
+            ).hide_operator_location(),
             random_number_generator=self.random_number_generator,
         )
         perturber = SituationPerturber(world_graph=world_graph)

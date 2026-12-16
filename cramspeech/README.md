@@ -104,9 +104,14 @@ gpsr-export-dataset --archive-directory data/procthor_houses/_archives \
   families, situations, styles, query strategies and queries.
 - A query uses only words the model has read: the instruction, the robot location and the
   answers so far, or the fixed capabilities of a place. A refusal comes after the planner looked.
+- The queries first ask for every object, room and place the instruction names, in its order and
+  whether or not the map is right, since a model cannot know that before it has asked. Then they
+  ask for what else the plan needs. No conversation has more than 8 turns of queries.
+- A plan goes to the operator before it hands over or says anything to them, since nothing tells
+  the model where they are.
 - Each episode has one of four query strategies: one query per turn, all lookups the instruction
-  allows in one turn, queries with every condition the instruction gives, or a first query that
-  finds nothing. The model sees that mistake but does not learn to write it.
+  allows in one turn, queries for a place in the room the instruction names, or a first query
+  that finds nothing. The model sees that mistake but does not learn to write it.
 - No house and no instruction is in two splits. The same seed writes the same bytes, whatever
   `--workers` is: the splits are drawn in shards of 100 episodes, which the workers share.
 - `--preview 5` logs five training conversations and writes nothing.

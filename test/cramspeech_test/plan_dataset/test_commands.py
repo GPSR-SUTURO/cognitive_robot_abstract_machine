@@ -428,6 +428,55 @@ def test_every_household_path_binds_to_a_goal_that_its_plan_reaches(
         verified_plan(world_graph=command_world, state=state, command=command)
 
 
+@pytest.mark.parametrize("path", [("answerMyQuestion",), ("bringMeObj",)], ids=" ".join)
+def test_plan_goes_to_the_operator_also_where_they_already_are(
+    bind: Callable[..., list[BoundCommand]],
+    command_world: WorldGraph,
+    command_state: SymbolicState,
+    path: tuple[str, ...],
+) -> None:
+    """
+    Nothing the robot is told or shown says where the operator is, so the plan goes to
+    them even if the robot happens to stand at the same place.
+    """
+    for operator_location in ("living_room_1", "side_table_1"):
+        state = SymbolicState.from_world_graph(
+            world_graph=command_world,
+            robot_location=operator_location,
+            operator_location=operator_location,
+        ).hide_operator_location()
+        for command in bind(path=path, state=state):
+            assert (
+                NavigateToPersonStep(person=PersonName.OPERATOR)
+                in verified_plan(
+                    world_graph=command_world, state=state, command=command
+                ).steps
+            )
+
+
+def test_container_is_opened_before_the_object_that_goes_into_it_is_taken(
+    bind: Callable[..., list[BoundCommand]],
+    command_world: WorldGraph,
+    command_state: SymbolicState,
+) -> None:
+    """
+    The one hand is full once the robot took the object, so the plan opens the container
+    first and closes it last.
+    """
+    commands = bind(path=("putObjInContainer",))
+
+    assert commands
+    for command in commands:
+        steps = verified_plan(
+            world_graph=command_world, state=command_state, command=command
+        ).steps
+        assert [
+            type(step)
+            for step in steps
+            if isinstance(step, (OpenStep, PickUpStep, PlaceStep, CloseStep))
+        ] == [OpenStep, PickUpStep, PlaceStep, CloseStep]
+
+
 def test_held_object_is_placed_by_its_word(
     bind: Callable[..., list[BoundCommand]],
     command_world: WorldGraph,
@@ -443,6 +492,62 @@ def test_held_object_is_placed_by_its_word(
             world_graph=command_world, state=holding_state, command=command
         )
         assert 'place(object="apple", ' in plan.to_python_text()
+
+
+def test_robot_told_only_to_go_somewhere_drives_there(
+    bind: Callable[..., list[BoundCommand]],
+    command_world: WorldGraph,
+    command_state: SymbolicState,
+) -> None:
+    """
+    The whole plan is one drive to the room or place the sentence names, which is never
+    where the robot already stands.
+    """
+    state = replace(command_state, robot_location="kitchen_1")
+    commands = bind(path=("goToPlace",), state=state)
+
+    assert {RoomKind.BEDROOM, "desk"} <= {
+        command.sentence.split(" the ")[1] for command in commands
+    }
+    for command in commands:
+        [location] = command.mentions.location_identifiers
+        assert verified_plan(
+            world_graph=command_world, state=state, command=command
+        ).steps == (NavigateToLocationStep(location=location),)
+
+
+@pytest.mark.parametrize(
+    ("uses_everyday_words", "articles"),
+    [
+        pytest.param(False, {"a", "an"}, id="official"),
+        pytest.param(True, {"a", "an", "the"}, id="everyday"),
+    ],
+)
+def test_everyday_words_also_name_an_object_to_fetch_with_the_definite_article(
+    catalog: CommandCatalog,
+    command_world: WorldGraph,
+    command_state: SymbolicState,
+    uses_everyday_words: bool,
+    articles: set[str],
+) -> None:
+    """
+    An object the robot has to fetch is *the* apple as well as *an* apple, so that *the*
+    does not stand only for what the robot holds or cannot take.
+    """
+    sentences = [
+        CommandBinder(
+            catalog=catalog,
+            world_graph=command_world,
+            state=command_state,
+            random_number_generator=Random(seed),
+            uses_everyday_words=uses_everyday_words,
+        )
+        .bind_command(path=("bringMeObj",))
+        .sentence
+        for seed in range(40)
+    ]
+
+    assert {sentence.split(" me ")[1].split()[0] for sentence in sentences} == articles
 
 
 def test_goal_that_already_holds_or_needs_the_hand_is_never_bound(
@@ -746,6 +851,39 @@ def test_composed_command_is_planned_as_one_and_reaches_both_goals(
     assert meeting.compose(second=answering) is None
 
 
+def test_composed_command_with_a_drive_is_done_in_the_order_it_is_said(
+    bind: Callable[..., list[BoundCommand]],
+    command_world: WorldGraph,
+    command_state: SymbolicState,
+) -> None:
+    """
+    A robot told to go somewhere and answer the operator drives there first, and one
+    told to answer and go there ends there.
+    """
+    going = next(
+        command
+        for command in bind(path=("goToPlace",))
+        if command.mentions.location_identifiers == {"desk_1"}
+    )
+    answering = bind(path=("answerMyQuestion",))[0]
+    drive = NavigateToLocationStep(location="desk_1")
+    answer = (
+        NavigateToPersonStep(person=PersonName.OPERATOR),
+        AnswerQuestionStep(person=PersonName.OPERATOR),
+    )
+
+    for composed, steps in (
+        (going.compose(second=answering), (drive, *answer)),
+        (answering.compose(second=going), (*answer, drive)),
+    ):
+        assert (
+            verified_plan(
+                world_graph=command_world, state=command_state, command=composed
+            ).steps
+            == steps
+        )
+
+
 # %% containers and rooms of one kind
 def test_object_in_a_closed_container_is_taken_between_opening_and_closing_it(
     bind: Callable[..., list[BoundCommand]],
@@ -833,6 +971,57 @@ def test_room_of_a_repeated_kind_is_named_only_where_the_object_resolves_it(
     for command in commands:
         assert "book" in command.sentence
         verified_plan(world_graph=two_bedroom_world, state=state, command=command)
+
+
+def test_room_of_a_repeated_kind_is_not_named_if_the_map_does_not_show_which_one(
+    bind: Callable[..., list[BoundCommand]],
+    two_bedroom_world: WorldGraph,
+) -> None:
+    """
+    No answer about the map tells in which of two bedrooms the book is, where the map
+    does not show the book or shows it in the wrong one.
+    """
+    state = SymbolicState.from_world_graph(
+        world_graph=two_bedroom_world,
+        robot_location="bedroom_1",
+        operator_location="bedroom_1",
+    )
+    book = state.object_places["book_1"]
+    other_locations = state.believed_object_locations - {book}
+
+    for believed_object_locations in (
+        other_locations,
+        other_locations | {replace(book, location_identifier="desk_1")},
+    ):
+        assert not bind(
+            path=("findObjInRoom", "takeObj", "deliverObjToMe"),
+            state=replace(state, believed_object_locations=believed_object_locations),
+            world_graph=two_bedroom_world,
+            seed_count=100,
+        )
+
+
+# %% situations
+def test_no_drawn_situation_tells_the_robot_where_the_operator_is(
+    catalog: CommandCatalog, command_world: WorldGraph
+) -> None:
+    """
+    The operator really is at a room or place, where the robot does not believe them.
+    """
+    drawer = InstructionDrawer(catalog=catalog, random_number_generator=Random(0))
+    locations = {
+        location.identifier
+        for location in (*command_world.rooms, *command_world.places)
+    }
+
+    for _ in range(10):
+        state = drawer.draw_situation(
+            world_graph=command_world, is_query_free=False
+        ).state
+        operator = state.people_by_name[PersonName.OPERATOR]
+        believed_operator = state.believed_people_by_name[PersonName.OPERATOR]
+        assert operator.location_identifier in locations
+        assert believed_operator.location_identifier not in locations
 
 
 # %% balance

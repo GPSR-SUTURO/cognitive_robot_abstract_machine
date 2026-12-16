@@ -86,3 +86,27 @@ class TooFewWorlds(DataclassException):
 
     def suggest_correction(self) -> str:
         return "Give the split more worlds or ask for fewer episodes."
+
+
+# %% reading
+@dataclass(kw_only=True)
+class TooFewEpisodes(DataclassException):
+    """
+    Raised when more episodes are asked for than a split holds.
+    """
+
+    needed_count: int
+    """
+    How many episodes the split has to hold.
+    """
+
+    available_count: int
+    """
+    How many episodes the split holds.
+    """
+
+    def error_message(self) -> str:
+        return f"{self.needed_count} episodes are needed, but the split holds {self.available_count}."
+
+    def suggest_correction(self) -> str:
+        return "Ask for fewer episodes or export a larger split."

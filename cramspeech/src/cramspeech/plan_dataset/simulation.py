@@ -767,6 +767,21 @@ class SymbolicState:
         """
         return {person.name: person for person in self.believed_people}
 
+    def hide_operator_location(self) -> SymbolicState:
+        """
+        :return: The moment in which the robot believes the operator at a location of
+            their own that is no room or place, so that a plan has to go to them.
+        """
+        return replace(
+            self,
+            believed_people=tuple(
+                replace(person, location_identifier=PersonName.OPERATOR)
+                if person.name == PersonName.OPERATOR
+                else person
+                for person in self.believed_people
+            ),
+        )
+
     def move_person(self, *, name: str, location_identifier: str) -> SymbolicState:
         """
         :param name: The name of a person.

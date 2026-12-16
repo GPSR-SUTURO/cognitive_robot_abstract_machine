@@ -125,6 +125,11 @@ class CommandResourceKey(StrEnum):
     The EGPSR families.
     """
 
+    NAVIGATION_TEMPLATES = "navigation_templates"
+    """
+    The commands that only send the robot somewhere.
+    """
+
     HOUSEHOLD_TEMPLATES = "household_templates"
     """
     The household commands, which the official generator does not know.
@@ -194,6 +199,12 @@ class TemplateSlot(StrEnum):
     ARTICLE = "art"
     """
     The indefinite article of the word after it.
+    """
+
+    OBJECT_ARTICLE = "objArt"
+    """
+    The article of the object after it that the robot has to fetch, which everyday
+    speech calls *the* apple as well as *an* apple.
     """
 
 
@@ -873,6 +884,33 @@ class GoToMeaning(Meaning):
 
     def bind(self, *, binder: CommandBinder, draft: CommandDraft) -> bool:
         draft.pending_location = draft.reference_slot(slot=self.location)
+        return True
+
+
+@dataclass(frozen=True, kw_only=True)
+class ArriveMeaning(Meaning):
+    """
+    The robot goes to a location where it does not stand yet and has nothing else to do
+    there.
+    """
+
+    location: LocationSlot
+    """
+    The slot that names the location.
+    """
+
+    def bind(self, *, binder: CommandBinder, draft: CommandDraft) -> bool:
+        location = binder.choose_location(
+            reference=draft.reference_slot(slot=self.location),
+            excluded_identifiers=frozenset(),
+        )
+        if location is None or location.identifier == binder.state.robot_location:
+            return False
+        target_identifiers = frozenset({location.identifier})
+        draft.stages[-1].append(RobotAtGoal(target_identifiers=target_identifiers))
+        draft.add_vocabulary(
+            vocabulary=CommandVocabulary(location_identifiers=target_identifiers)
+        )
         return True
 
 
@@ -1572,6 +1610,11 @@ class CommandFamily(StrEnum):
     The EGPSR families: a person who waits with a request, and trash on the floor.
     """
 
+    NAVIGATION = "navigation"
+    """
+    The commands that only send the robot somewhere.
+    """
+
     HOUSEHOLD = "household"
     """
     The household commands, which the official generator does not know.
@@ -1697,6 +1740,11 @@ class CommandCatalog:
     The EGPSR families a command starts with, by name.
     """
 
+    navigation_templates: dict[str, CommandTemplate]
+    """
+    The commands that only send the robot somewhere, by name.
+    """
+
     household_templates: dict[str, CommandTemplate]
     """
     The household commands, by name, which the official generator does not know.
@@ -1772,6 +1820,9 @@ class CommandCatalog:
                 for key, names in data[CommandResourceKey.FOLLOWUP_CHOICES].items()
             },
             egpsr_templates=read_templates(CommandResourceKey.EGPSR_TEMPLATES),
+            navigation_templates=read_templates(
+                CommandResourceKey.NAVIGATION_TEMPLATES
+            ),
             household_templates=read_templates(CommandResourceKey.HOUSEHOLD_TEMPLATES),
             polite_requests=tuple(data[CommandResourceKey.POLITE_REQUESTS]),
             official_connector=data[CommandResourceKey.OFFICIAL_CONNECTOR],
@@ -1799,6 +1850,7 @@ class CommandCatalog:
             **self.templates,
             **self.followups,
             **self.egpsr_templates,
+            **self.navigation_templates,
             **self.household_templates,
         }
 
@@ -1845,6 +1897,13 @@ class CommandCatalog:
         return self.expand_paths(templates=self.egpsr_templates)
 
     @cached_property
+    def navigation_paths(self) -> tuple[tuple[str, ...], ...]:
+        """
+        Every complete path of the commands that only send the robot somewhere.
+        """
+        return self.expand_paths(templates=self.navigation_templates)
+
+    @cached_property
     def household_paths(self) -> tuple[tuple[str, ...], ...]:
         """
         Every complete path of the household commands.
@@ -1859,6 +1918,7 @@ class CommandCatalog:
         return {
             CommandFamily.GPSR: self.gpsr_paths,
             CommandFamily.EGPSR: self.egpsr_paths,
+            CommandFamily.NAVIGATION: self.navigation_paths,
             CommandFamily.HOUSEHOLD: self.household_paths,
         }
 

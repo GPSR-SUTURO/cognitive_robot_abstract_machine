@@ -32,6 +32,7 @@ from cramspeech.plan_dataset.commands import (
     CommandFamily,
 )
 from cramspeech.plan_dataset.exceptions import (
+    TooFewEpisodes,
     TooFewWorlds,
 )
 from cramspeech.plan_dataset.simulation import SituationKind
@@ -188,6 +189,35 @@ class TaskBundle:
             for line in path.read_text(encoding="utf-8").splitlines()
         ]
 
+    @classmethod
+    def read_split(
+        cls,
+        *,
+        dataset_directory: Path,
+        split: DatasetSplit,
+        first_episode: int = 0,
+        episode_count: int | None = None,
+    ) -> list[TaskBundle]:
+        """
+        :param dataset_directory: The directory a dataset was exported to.
+        :param split: The split to read from.
+        :param first_episode: The position of the first episode to read.
+        :param episode_count: How many episodes to read, or none for all that follow.
+        :return: The episodes, in order.
+        :raises TooFewEpisodes: If the split ends before the last one.
+        """
+        episodes = cls.read_json_lines(
+            path=dataset_directory / f"{split}{DatasetFileName.EPISODE_SUFFIX}"
+        )
+        end_episode = (
+            len(episodes) if episode_count is None else first_episode + episode_count
+        )
+        if len(episodes) < end_episode:
+            raise TooFewEpisodes(
+                needed_count=end_episode, available_count=len(episodes)
+            )
+        return episodes[first_episode:end_episode]
+
 
 @dataclass(kw_only=True)
 class EpisodeGenerator:
@@ -247,6 +277,12 @@ class EpisodeGenerator:
     )
     """
     The share of the episodes each query strategy gets.
+    """
+
+    maximum_query_turn_count: int = 8
+    """
+    The most turns of queries of a conversation, as many as the inference allows. An
+    instruction that needs more is asked in batches.
     """
 
     def generate_split(
@@ -336,6 +372,11 @@ class EpisodeGenerator:
             conversation = builder.build_conversation(
                 drawn_instruction=drawn_instruction
             )
+            if len(conversation.exchanges) > self.maximum_query_turn_count:
+                strategy = QueryStrategy.BATCHED
+                conversation = replace(builder, strategy=strategy).build_conversation(
+                    drawn_instruction=drawn_instruction
+                )
             if strategy is not QueryStrategy.ONE_BY_ONE and conversation == replace(
                 builder, strategy=QueryStrategy.ONE_BY_ONE
             ).build_conversation(drawn_instruction=drawn_instruction):

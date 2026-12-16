@@ -6,6 +6,7 @@ of episodes into splits.
 
 from __future__ import annotations
 
+from functools import partial
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -29,6 +30,7 @@ from cramspeech.plan_dataset.dataset import (
     WorldGraphSource,
 )
 from cramspeech.plan_dataset.exceptions import (
+    TooFewEpisodes,
     TooFewWorlds,
 )
 from cramspeech.plan_dataset.planner import (
@@ -318,21 +320,30 @@ def test_oracle_asks_for_each_location_before_the_plan_names_it(
     world_graph: WorldGraph, start_state: SymbolicState
 ) -> None:
     """
-    The oracle asks for the object the plan looks for where it does, for furniture by
-    its type, and not for a room an answer already named or the robot stands in.
+    The oracle asks for the object and for each location the sentence names, in its
+    order, and not for the side table, which the answer about the apple named.
     """
-    drawn_instruction = drawn_instruction_of(
-        world_graph=world_graph,
-        state=start_state,
-        sentence="Find an apple, go to the desk and come back to the kitchen.",
-        plan_text='navigate(location="side_table_1")\nfind(object="apple")\n'
-        'navigate(location="desk_1")\nnavigate(location="kitchen_1")',
-        target_identifier="kitchen_1",
-        situation_kind=SituationKind.CLEAN_MAP,
+    drawn_instruction = replace(
+        drawn_instruction_of(
+            world_graph=world_graph,
+            state=start_state,
+            sentence="Find an apple, go to the desk and come back to the kitchen.",
+            plan_text='navigate(location="side_table_1")\nfind(object="apple")\n'
+            'navigate(location="desk_1")\nnavigate(location="kitchen_1")',
+            target_identifier="kitchen_1",
+            situation_kind=SituationKind.CLEAN_MAP,
+        ),
+        command_mentions=(
+            CommandVocabulary(
+                location_identifiers=frozenset({"side_table_1", "desk_1", "kitchen_1"}),
+                object_names=frozenset({"apple"}),
+            ),
+        ),
     )
     queries = (
         EqlQuery.from_object_word(word="apple"),
         EqlQuery.from_place_words(place_word="desk"),
+        EqlQuery.from_room_word(word="kitchen"),
     )
     engine = WorldQueryEngine(world_graph=world_graph)
 
@@ -429,6 +440,33 @@ def test_shown_identifiers_hide_the_objects_no_answer_showed(
     assert episode.shown_identifiers(
         queries=[EqlQuery.from_place_words(place_word="side table")]
     ) == {PersonName.OPERATOR, "kitchen_1", "side_table_1", "knife_1"}
+
+
+def test_conversation_never_has_more_query_turns_than_a_model_may_take(
+    catalog: CommandCatalog, world_graph: WorldGraph
+) -> None:
+    """
+    An instruction that takes more turns one query at a time is asked in batches.
+    """
+    maximum_query_turn_count = 2
+    episodes = EpisodeGenerator(
+        catalog=catalog,
+        seed=0,
+        strategy_shares={QueryStrategy.ONE_BY_ONE: 1.0},
+        maximum_query_turn_count=maximum_query_turn_count,
+        episodes_per_world=10,
+        maximum_draws_per_world=100,
+    ).generate_split(
+        split=DatasetSplit.TRAIN, world_graphs=[world_graph], episode_count=10
+    )
+
+    assert {episode.query_strategy for episode in episodes} == {
+        QueryStrategy.ONE_BY_ONE,
+        QueryStrategy.BATCHED,
+    }
+    for episode in episodes:
+        if episode.query_strategy is QueryStrategy.ONE_BY_ONE:
+            assert len(episode.conversation.exchanges) <= maximum_query_turn_count
 
 
 # %% export
@@ -596,6 +634,33 @@ def test_episodes_read_back_to_themselves_and_skip_an_instruction_of_another_spl
     assert not sentences & {
         episode.drawn_instruction.sentence.casefold() for episode in repeated
     }
+
+
+def test_part_of_a_split_is_read_unless_it_goes_past_the_end(
+    catalog: CommandCatalog, command_world: WorldGraph, tmp_path: Path
+) -> None:
+    """
+    The episodes are those from the first position on, and one too many is refused.
+    """
+    episodes = EpisodeGenerator(catalog=catalog, seed=0).generate_split(
+        split=DatasetSplit.TRAIN,
+        world_graphs=[
+            copy_world(world_graph=command_world, number=number) for number in range(2)
+        ],
+        episode_count=4,
+    )
+    path = tmp_path / f"{DatasetSplit.TRAIN}{DatasetFileName.EPISODE_SUFFIX}"
+    path.write_text(
+        "".join(episode.to_json_line() for episode in episodes), encoding="utf-8"
+    )
+    read_part = partial(
+        TaskBundle.read_split, dataset_directory=tmp_path, split=DatasetSplit.TRAIN
+    )
+
+    assert read_part() == episodes
+    assert read_part(first_episode=1, episode_count=2) == episodes[1:3]
+    with pytest.raises(TooFewEpisodes):
+        read_part(first_episode=2, episode_count=3)
 
 
 def test_split_with_too_few_worlds_raises(
