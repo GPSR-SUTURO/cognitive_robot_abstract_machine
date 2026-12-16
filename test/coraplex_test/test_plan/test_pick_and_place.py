@@ -13,9 +13,6 @@ import numpy as np
 import pytest
 
 from coraplex.plans.context_extensions import RobotAccess
-from coraplex.robot_plans.actions.composite.transporting import (
-    ManipulationAtStandingPoseAction,
-)
 from coraplex.robot_plans.generated_commands import ActionMapper
 from coraplex.robot_plans.pick_and_place import (
     Extent,
@@ -31,13 +28,11 @@ from semantic_digital_twin.predefined_maps.kitchen_environment import KitchenEnv
 from semantic_digital_twin.robots.hsrb import HSRB
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     Cupboard,
-    DiningTable,
     Milk,
     ShelfLayer,
     TrashCan,
 )
 from semantic_digital_twin.world import World
-from semantic_digital_twin.world_description.world_entity import SemanticAnnotation
 from semantic_digital_twin.world_description.geometry import (
     Scale,
     VolumetricBoundingBox,
@@ -255,17 +250,14 @@ def test_standing_pose_before_a_layer_faces_into_the_cabinet(
 # %% Where on shelf layers a held object can be put
 
 
-def test_place_pose_on_a_shelf_layer_lets_go_of_the_object_above_the_layer(
+def test_place_pose_on_a_shelf_layer_stands_the_object_on_the_layer(
     context: StatechartContext, milk: Milk, cupboard_fronts: list[LayerFront]
 ) -> None:
     robot = context.require_extension(extension_type=RobotAccess).robot
     hold(held_object=milk, robot=robot)
     front = cupboard_fronts[0]
     poses = PlacePosesOnShelfLayers(
-        fronts=[front],
-        held_object=milk,
-        arm=robot.all_arms[0],
-        release_height=ManipulationPlanner.release_height,
+        fronts=[front], held_object=milk, arm=robot.all_arms[0]
     )
 
     place_pose = next(iter(poses))
@@ -279,9 +271,7 @@ def test_place_pose_on_a_shelf_layer_lets_go_of_the_object_above_the_layer(
     box = front.surface_box
     assert box.min_x <= surface_P_place[0] <= box.max_x
     assert box.min_y <= surface_P_place[1] <= box.max_y
-    assert surface_P_place[2] == pytest.approx(
-        box.max_z - held_box.min_z + ManipulationPlanner.release_height
-    )
+    assert surface_P_place[2] == pytest.approx(box.max_z - held_box.min_z)
 
 
 def test_place_pose_on_a_shelf_layer_points_the_hand_into_the_cabinet(
@@ -298,14 +288,7 @@ def test_place_pose_on_a_shelf_layer_points_the_hand_into_the_cabinet(
     approach_x, approach_y = arm.end_effector.held_body_T_grasp.to_np()[:2, 0]
 
     place_pose = next(
-        iter(
-            PlacePosesOnShelfLayers(
-                fronts=[front],
-                held_object=milk,
-                arm=arm,
-                release_height=ManipulationPlanner.release_height,
-            )
-        )
+        iter(PlacePosesOnShelfLayers(fronts=[front], held_object=milk, arm=arm))
     )
 
     hand_yaw = float(place_pose.yaw) + float(np.arctan2(approach_y, approach_x))
@@ -347,7 +330,7 @@ def test_placing_in_a_cupboard_tries_poses_on_its_shelf_layers(
     assert isinstance(placing.manipulation, Match)
 
 
-def test_dropping_into_a_trash_can_aims_at_resting_on_its_rim(
+def test_dropping_into_a_trash_can_lets_go_above_its_rim(
     context: StatechartContext, milk: Milk
 ) -> None:
     world = context.world
@@ -367,36 +350,9 @@ def test_dropping_into_a_trash_can_aims_at_resting_on_its_rim(
         placing.manipulated_location, trash_can.root
     ).to_np()[:3, 3]
     assert trash_can_P_drop == pytest.approx(
-        [0.0, 0.0, trash_can_box.max_z - held_box.min_z]
-    )
-
-
-def release_height_above_target(placing: ManipulationAtStandingPoseAction) -> float:
-    """
-    :param placing: A placing whose manipulation puts the object down by one place.
-    :return: How far, in meters, the place lets go of the object above where the
-        placing aims it to rest, along the vertical of the world.
-    """
-    world = placing.manipulated_object._world
-    world_P_target = world.transform(placing.manipulated_location, world.root)
-    world_P_release = world.transform(placing.manipulation.place.goal_pose, world.root)
-    return float(world_P_release.z) - float(world_P_target.z)
-
-
-@pytest.mark.parametrize("location_type", [DiningTable, TrashCan])
-def test_placing_lets_go_of_the_object_above_where_it_rests(
-    context: StatechartContext, milk: Milk, location_type: type[SemanticAnnotation]
-) -> None:
-    """
-    The object is let go a little above where it would rest, so that it touching the
-    surface early does not stop the hand short of the pose that opens the gripper.
-    """
-    [location, *_] = context.world.get_semantic_annotations_by_type(location_type)
-
-    placing = ActionMapper(context=context).create_placing(
-        named_object=milk, location_type=location_type, location=location
-    )
-
-    assert release_height_above_target(placing) == pytest.approx(
-        ManipulationPlanner.release_height
+        [
+            0.0,
+            0.0,
+            trash_can_box.max_z - held_box.min_z + ManipulationPlanner.drop_clearance,
+        ]
     )

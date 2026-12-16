@@ -451,23 +451,12 @@ class FreeSpaceFinder:
         :param edge_middle: The middle of the edge of ``placeable_area`` the robot
             reaches over, see :meth:`middle_of_edge_facing`.
         :return: For each other graspable object resting on ``surface``, where the
-            center of ``placed_object`` may not lie: so close to that object that
-            ``placed_object`` or the open gripper of :attr:`robot` around it keeps less
-            than :attr:`object_margin` from it, or behind it as seen from the edge of
-            ``edge_middle``, in the frame of the supporting surface.
+            center of ``placed_object`` may not lie: closer than :attr:`object_margin`
+            to that object, or behind it as seen from the edge of ``edge_middle``, in
+            the frame of the supporting surface.
         """
         object_extents = placed_object.root.combined_mesh.extents
-        half_gripper_openings = (
-            []
-            if self.robot is None
-            else [
-                arm.end_effector.separation_when_open / 2 for arm in self.robot.all_arms
-            ]
-        )
-        clearance = (
-            max([object_extents[:2].max() / 2, *half_gripper_openings])
-            + self.object_margin
-        )
+        clearance = object_extents[:2].max() / 2 + self.object_margin
         surface_P_center = self.world.transform(
             placeable_area.center, surface.supporting_surface
         )

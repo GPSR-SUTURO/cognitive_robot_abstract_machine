@@ -23,11 +23,7 @@ from coraplex.robot_plans.actions.composite.transporting import (
 )
 from coraplex.robot_plans.actions.core.placing import YawKeepingPlaceAction
 from coraplex.robot_plans.exceptions import NoGraspFitsGripper, NoStandingPoseOnFloor
-from krrood_spatial_math.spatial_types import (
-    HomogeneousTransformationMatrix,
-    Pose,
-    Pose2D,
-)
+from krrood_spatial_math.spatial_types import Pose, Pose2D
 from semantic_digital_twin.reasoning.predicates import OverFloorPlan
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     Cabinet,
@@ -286,10 +282,9 @@ class LayerFront:
 @dataclass(kw_only=True)
 class PlacePosesOnShelfLayers(Iterable[Pose]):
     """
-    The poses at which a held object can be let go of over shelf layers: over free space
-    of a layer and wholly over it, :attr:`release_height` above it, turned so that the
-    hand holding it points into the cabinet, and reached through the opening without
-    passing over anything on the layer.
+    The poses at which a held object can be set down on shelf layers: on free space of a
+    layer and wholly on it, turned so that the hand holding it points into the cabinet,
+    and reached through the opening without passing over anything on the layer.
 
     The layers are taken in the order of :attr:`fronts`, and on each layer the pose
     nearest the middle of its front edge comes first.
@@ -308,11 +303,6 @@ class PlacePosesOnShelfLayers(Iterable[Pose]):
     arm: Arm
     """
     The arm holding :attr:`held_object`, whose grasp on it decides how it is turned.
-    """
-
-    release_height: float
-    """
-    How far above the layer the lowest point of the object is let go, in meters.
     """
 
     finger_clearance: float = 0.03
@@ -381,7 +371,7 @@ class PlacePosesOnShelfLayers(Iterable[Pose]):
                 Pose.from_xyz_rpy(
                     x=position[0],
                     y=position[1],
-                    z=front.surface_box.max_z - held_box.min_z + self.release_height,
+                    z=front.surface_box.max_z - held_box.min_z,
                     yaw=yaw,
                     reference_frame=surface,
                 ),
@@ -465,11 +455,10 @@ class ManipulationPlanner:
     front of the open doors, which physics does not let collision avoidance see it hit.
     """
 
-    release_height: float = 0.02
+    drop_clearance: float = 0.05
     """
-    How far above where a placed object would rest its lowest point is let go, in
-    meters, so that the object touching down early does not stop the hand short of the
-    pose at which the gripper opens.
+    How far above a trash can's rim the bottom of a dropped object is when it is let go,
+    in meters.
     """
 
     @property
@@ -528,10 +517,10 @@ class ManipulationPlanner:
     ) -> ManipulationAtStandingPoseAction:
         """
         :param held_object: The object to put down, held by :attr:`arm`.
-        :param target_location: Where the object is to rest.
+        :param target_location: Where to put the object down.
         :return: A placing that carries the object to the standing pose closest to
-            ``target_location`` the reachability costmap offers and lets go of it
-            :attr:`release_height` above there, turned as it is held.
+            ``target_location`` the reachability costmap offers and puts it down there,
+            turned as it is held.
         """
         arm = self.arm
         standing_pose = self.standing_pose_on_floor(
@@ -542,20 +531,13 @@ class ManipulationPlanner:
                 obstacle_clearance=self.obstacle_clearance,
             )
         )
-        world = self.context.world
-        release_pose = (
-            HomogeneousTransformationMatrix.from_xyz_rpy(
-                z=self.release_height, reference_frame=world.root
-            )
-            @ world.transform(target_location, world.root).homogeneous_matrix
-        ).pose
         return ManipulationAtStandingPoseAction(
             standing_pose=standing_pose,
             manipulated_location=target_location,
             manipulation=MoveAndPlaceAction.from_standing_position(
                 standing_position=standing_pose,
                 graspable=held_object,
-                goal_pose=release_pose,
+                goal_pose=target_location,
                 arm=arm,
                 place_type=YawKeepingPlaceAction,
             ),
@@ -588,10 +570,7 @@ class ManipulationPlanner:
                 standing_position=standing_pose,
                 graspable=held_object,
                 goal_poses=PlacePosesOnShelfLayers(
-                    fronts=fronts,
-                    held_object=held_object,
-                    arm=arm,
-                    release_height=self.release_height,
+                    fronts=fronts, held_object=held_object, arm=arm
                 ),
                 look_target=front_middle,
                 arm=arm,
@@ -607,9 +586,9 @@ class ManipulationPlanner:
         """
         :param held_object: The object to drop, held by :attr:`arm`.
         :param trash_can: The trash can to drop it into.
-        :return: A placing, as :meth:`place` plans it, for the object to rest upright
-            on the rim over the middle of the opening of ``trash_can``, so it is let go
-            :attr:`release_height` above the rim.
+        :return: A placing, as :meth:`place` plans it, that lets go of the object upright
+            over the middle of the opening of ``trash_can``, its lowest point
+            :attr:`drop_clearance` above the rim.
         """
         world = self.context.world
         trash_can_box = trash_can.root.collision.as_bounding_box_collection_in_frame(
@@ -618,14 +597,14 @@ class ManipulationPlanner:
         held_box = held_object.root.collision.as_bounding_box_collection_in_frame(
             held_object.root
         ).bounding_box()
-        resting_on_rim = world.transform(
+        drop_pose = world.transform(
             Pose.from_xyz_rpy(
-                z=trash_can_box.max_z - held_box.min_z,
+                z=trash_can_box.max_z - held_box.min_z + self.drop_clearance,
                 reference_frame=trash_can.root,
             ),
             world.root,
         )
-        return self.place(held_object, resting_on_rim)
+        return self.place(held_object, drop_pose)
 
     def standing_pose_on_floor(self, location: ReachabilityLocation) -> Pose2D:
         """
