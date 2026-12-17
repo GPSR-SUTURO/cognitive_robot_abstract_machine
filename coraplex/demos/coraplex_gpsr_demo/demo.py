@@ -297,7 +297,7 @@ class SceneName(StrEnum):
                     world_source=KitchenEnvironment(),
                     robot_start=HomogeneousTransformationMatrix.from_xyz_rpy(),
                     operator_pose=HomogeneousTransformationMatrix.from_xyz_rpy(
-                        x=4.545, y=-0.91, yaw=numpy.pi
+                        x=4.63, y=-1.135, yaw=numpy.pi
                     ),
                     objects={
                         "counter_top": ModelFile.MILK.object_specification(

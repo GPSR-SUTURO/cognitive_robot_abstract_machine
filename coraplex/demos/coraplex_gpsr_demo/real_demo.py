@@ -40,7 +40,6 @@ from demo import (
 )
 from giskardpy.motion_statechart.ros2_nodes.topics import PublishOnStart
 from krrood.patterns.called_positionally import called_positionally
-from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix
 from robokudo.analysis_engine_process import AnalysisEngineModule, AnalysisEngineProcess
 from rosidl_runtime_py.utilities import get_message
 from semantic_digital_twin.datastructures.definitions import GripperState
@@ -226,15 +225,6 @@ class RealGpsrDemonstration(GpsrDemonstration):
     Whether the robot expects the doors and drawers of the kitchen to move.
     """
 
-    map_T_scene: HomogeneousTransformationMatrix = field(
-        default_factory=lambda: HomogeneousTransformationMatrix.from_xyz_rpy(
-            x=0.44, y=0.14, yaw=-0.058
-        )
-    )
-    """
-    Where the kitchen lies on the laser map ``apartment_master1``.
-    """
-
     perception: AnalysisEngineProcess | None = field(
         default_factory=lambda: AnalysisEngineProcess(
             analysis_engine=AnalysisEngineModule.OBJECT_DETECTION
@@ -286,7 +276,7 @@ def main() -> None:
     logging.getLogger().setLevel(logging.INFO)
     parser = create_argument_parser(
         description="The real HSR carries out spoken instructions. Needs AMCL and Pumas "
-        "on the map apartment_master1, and a freshly started Giskard."
+        "on the map apartment_master1_e57, and a freshly started Giskard."
     )
     parser.add_argument(
         "--perceive",
