@@ -54,6 +54,7 @@ from cramph.context import ContextExtension, StatechartContext
 from krrood.entity_query_language.factories import a
 from krrood.entity_query_language.query.match import Match
 from krrood_spatial_math.spatial_types import (
+    Point2,
     Point3,
     Pose,
     Pose2D,
@@ -259,11 +260,17 @@ class FreeSpaceFinder:
     has space for it.
     """
 
-    def standing_pose(self, location: SemanticAnnotation) -> Pose2D:
+    def standing_pose(
+        self, location: SemanticAnnotation, *, start: Point2 | None = None
+    ) -> Pose2D:
         """
         :param location: The place the robot is to stand at.
-        :return: The free spot for the base of :attr:`robot` nearest the middle of
-            ``location``, facing it.
+        :param start: Where the robot comes from; ``None`` for where its base stands
+            now.
+        :return: The free spot for the base of :attr:`robot` near the middle of
+            ``location`` on the side of ``start``, facing it, as
+            :func:`~semantic_digital_twin.reasoning.queries.drive_to_free_space` picks
+            it.
         :raises NoRobotToStand: If :attr:`robot` is ``None``.
         :raises LocationWithoutBody: If ``location`` is neither a room nor has a body.
         :raises NoFreeStandingPose: If ``location`` lies over no room's floor.
@@ -272,7 +279,9 @@ class FreeSpaceFinder:
             raise NoRobotToStand(location=location)
         if not isinstance(location, (Room, HasRootBody)):
             raise LocationWithoutBody(location=location)
-        standing_pose = drive_to_free_space(robot=self.robot, goal=location)
+        standing_pose = drive_to_free_space(
+            robot=self.robot, goal=location, start=start
+        )
         if standing_pose is None:
             raise NoFreeStandingPose(location=location)
         return standing_pose
@@ -563,23 +572,34 @@ class ActionMapper:
             raise MissingActionArgument(action=ActionType.SAY, argument=PayloadKey.TEXT)
         return TalkingAction(speaking_text=text)
 
-    def create_navigation(self, location: SemanticAnnotation | None) -> Match:
+    def drive_goal(
+        self, location: SemanticAnnotation | None, *, start: Point2 | None = None
+    ) -> Pose2D:
         """
         :param location: The place the step goes to.
-        :return: Driving to a free spot for the robot at ``location``, around the
-            furniture and walls.
+        :param start: Where the robot comes from; ``None`` for where its base stands
+            now.
+        :return: The free spot for the robot at ``location``, see
+            :meth:`FreeSpaceFinder.standing_pose`.
         :raises MissingActionArgument: If the step names no place.
         """
         if location is None:
             raise MissingActionArgument(
                 action=ActionType.NAVIGATE, argument=PayloadKey.LOCATION
             )
-        finder = FreeSpaceFinder(
+        return FreeSpaceFinder(
             world=self.context.world,
             robot=self.context.require_extension(extension_type=RobotAccess).robot,
-        )
+        ).standing_pose(location, start=start)
+
+    def create_navigation(self, goal: Pose2D) -> Match:
+        """
+        :param goal: Where the robot's base is to stand.
+        :return: Driving to ``goal``, around the furniture and walls, keeping
+            :attr:`obstacle_clearance` from them.
+        """
         return a(PathPlanningNavigateAction)(
-            planar_goal_pose=finder.standing_pose(location),
+            planar_goal_pose=goal,
             obstacle_clearance=self.obstacle_clearance,
         )
 
@@ -734,6 +754,11 @@ class PlannedAction:
     The person the step looks for.
     """
 
+    drive_goal: Pose2D | None = None
+    """
+    Where the step drives the robot's base to; ``None`` if it is not a navigation.
+    """
+
     @property
     def room_type(self) -> type[Room] | None:
         """
@@ -757,6 +782,7 @@ class PlannedAction:
         context: StatechartContext,
         *,
         room_gone_to: Room | None = None,
+        drive_start: Point2 | None = None,
     ) -> Self:
         """
         :param data: One action of a generated plan.
@@ -765,6 +791,8 @@ class PlannedAction:
         :param room_gone_to: The room the plan sent the robot to before this action, in
             which a person is searched for if the action names no place, and an object
             if it names no room.
+        :param drive_start: Where a navigation drives from; ``None`` for where the
+            robot's base stands now.
         :return: The action it describes.
         :raises MissingActionArgument: If the action lacks an argument its kind needs.
         :raises UnmappedActionType: If the robot cannot perform this kind of action.
@@ -800,11 +828,13 @@ class PlannedAction:
         text = data.get(PayloadKey.TEXT)
 
         mapper = ActionMapper(context=context)
+        drive_goal = None
         match action_type:
             case ActionType.SAY:
                 action = mapper.create_saying(text)
             case ActionType.NAVIGATE:
-                action = mapper.create_navigation(location)
+                drive_goal = mapper.drive_goal(location, start=drive_start)
+                action = mapper.create_navigation(drive_goal)
             case ActionType.PICK_UP:
                 action = mapper.create_pick_up(named_object)
             case ActionType.PLACE:
@@ -828,6 +858,7 @@ class PlannedAction:
             location=location,
             object_annotation=named_object,
             person=person,
+            drive_goal=drive_goal,
         )
 
 
@@ -849,7 +880,8 @@ class GeneratedPlan:
         """
         A person or an object is searched for in the room the plan last sent the robot
         to, unless the step names a place for the person or a room for the object, or the
-        plan has since gone to a place or object.
+        plan has since gone to a place or object. A navigation after another one drives
+        from that one's goal.
 
         :param data: The actions of one generated plan.
         :param context: The context the plan runs in.
@@ -857,11 +889,17 @@ class GeneratedPlan:
         """
         actions: list[PlannedAction] = []
         room_gone_to: Room | None = None
+        drive_start: Point2 | None = None
         for action_data in data:
             action = PlannedAction.from_json(
-                action_data, context, room_gone_to=room_gone_to
+                action_data,
+                context,
+                room_gone_to=room_gone_to,
+                drive_start=drive_start,
             )
             actions.append(action)
+            if action.drive_goal is not None:
+                drive_start = action.drive_goal.position
             if isinstance(action.location, Room) and action.object_annotation is None:
                 room_gone_to = action.location
             elif action.location is not None or action.object_annotation is not None:

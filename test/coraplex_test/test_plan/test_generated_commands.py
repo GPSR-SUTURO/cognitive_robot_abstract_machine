@@ -79,7 +79,11 @@ from coraplex.plans.context_extensions import RobotAccess
 from coraplex.robot_plans.transformation_by_room import RoomVisitPlanner
 from semantic_digital_twin.datastructures.prefixed_name import PrefixedName
 from semantic_digital_twin.reasoning.predicates import OverFloorPlan
-from semantic_digital_twin.reasoning.queries import find_objects_in_room, find_room
+from semantic_digital_twin.reasoning.queries import (
+    drive_to_free_space,
+    find_objects_in_room,
+    find_room,
+)
 from semantic_digital_twin.predefined_maps.kitchen_environment import KitchenEnvironment
 from semantic_digital_twin.robots.hsrb import HSRB
 from semantic_digital_twin.robots.robot_parts import AbstractRobot
@@ -94,11 +98,15 @@ from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     LivingRoom,
     Milk,
     Room,
+    Sofa,
     Table,
 )
 from semantic_digital_twin.world import World
 from semantic_digital_twin.world_description.connections import FixedConnection
-from semantic_digital_twin.world_description.geometry import Scale
+from semantic_digital_twin.world_description.geometry import (
+    Scale,
+    VolumetricBoundingBox,
+)
 from semantic_digital_twin.world_description.shape_collection import (
     BoundingBoxCollection,
 )
@@ -296,17 +304,20 @@ def test_navigation_drives_to_a_free_standing_pose_at_each_location(
     payload: dict[str, Any], context_with_robot: StatechartContext
 ) -> None:
     """
-    Each navigation drives to the free spot for the robot at the location it names.
+    Each navigation drives to the free spot for the robot at the location it names,
+    coming from the previous navigation's goal.
     """
     [robot] = context_with_robot.world.get_semantic_annotations_by_type(HSRB)
     command = GeneratedCommand.from_json(payload, "go there", context_with_robot)
     drives = command.plans[0].actions[1:]
+    start = None
     for drive in drives:
         expected_target = FreeSpaceFinder(
             world=context_with_robot.world, robot=robot
-        ).standing_pose(drive.location)
+        ).standing_pose(drive.location, start=start)
         target = drive.action._kwargs_["planar_goal_pose"]
         assert numpy.allclose(target.to_np(), expected_target.to_np())
+        start = expected_target.position
 
 
 def test_navigation_to_the_room_the_robot_stands_in_keeps_its_place(
@@ -334,6 +345,61 @@ def test_navigation_to_the_room_the_robot_stands_in_keeps_its_place(
 
     target = command.plans[0].actions[0].action._kwargs_["planar_goal_pose"]
     assert (float(target.x), float(target.y)) == pytest.approx((kitchen_x, kitchen_y))
+
+
+def test_navigation_parks_on_the_side_the_previous_drive_arrives_from(
+    context_with_robot: StatechartContext,
+) -> None:
+    """
+    A drive after another drive picks its spot from the previous drive's goal, not from
+    where the robot stands while the plan is mapped.
+    """
+    world = context_with_robot.world
+    [robot] = world.get_semantic_annotations_by_type(HSRB)
+    [living_room] = world.get_semantic_annotations_by_type(LivingRoom)
+    sofa = living_room_sofa_box(world)
+    robot.root.parent_connection.origin = HomogeneousTransformationMatrix.from_xyz_rpy(
+        sofa.max_x + 2.0, float(sofa.center.y), 0, reference_frame=world.root
+    )
+    payload = {
+        PayloadKey.PLANS: [
+            [
+                {
+                    PayloadKey.ACTION: ActionType.NAVIGATE,
+                    PayloadKey.LOCATION: "kitchen",
+                },
+                {
+                    PayloadKey.ACTION: ActionType.NAVIGATE,
+                    PayloadKey.LOCATION: "living room",
+                },
+            ]
+        ]
+    }
+
+    to_kitchen, to_living_room = (
+        GeneratedCommand.from_json(
+            payload, "go to the kitchen and then to the living room", context_with_robot
+        )
+        .plans[0]
+        .actions
+    )
+
+    from_the_kitchen = drive_to_free_space(
+        robot=robot, goal=living_room, start=to_kitchen.drive_goal.position
+    )
+    from_where_the_robot_stands = drive_to_free_space(robot=robot, goal=living_room)
+    assert not numpy.allclose(
+        from_the_kitchen.to_np(), from_where_the_robot_stands.to_np()
+    )
+    assert numpy.allclose(to_living_room.drive_goal.to_np(), from_the_kitchen.to_np())
+
+
+def living_room_sofa_box(world: World) -> VolumetricBoundingBox:
+    """
+    :return: The bounding box of the sofa in the middle of the living room.
+    """
+    [sofa] = world.get_semantic_annotations_by_type(Sofa)
+    return sofa.as_bounding_box_collection_in_frame(world.root).bounding_box()
 
 
 # %% Rejecting steps that cannot be mapped
@@ -397,7 +463,7 @@ def test_placing_in_a_room_needs_no_free_standing_spot(
     free spot for the robot to stand on, instead of reporting the named room as missing.
     """
     monkeypatch.setattr(
-        generated_commands, "drive_to_free_space", lambda *, robot, goal: None
+        generated_commands, "drive_to_free_space", lambda *, robot, goal, start: None
     )
     with pytest.raises(NoFreeTopInRoom):
         PlannedAction.from_json(
