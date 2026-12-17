@@ -21,6 +21,7 @@ from coraplex.robot_plans.exceptions import (
     NoFreeSurface,
     NoFreeTopInRoom,
     NoPersonFound,
+    NoRobotToStand,
     NothingToFind,
     ObjectNotGraspable,
     ObjectNotInRoom,
@@ -60,8 +61,7 @@ from krrood_spatial_math.spatial_types import (
 from semantic_digital_twin.reasoning.predicates import SupportedBy
 from semantic_digital_twin.reasoning.queries import (
     closest_object_in_a_room,
-    find_free_space_in_room,
-    find_free_space_next_to,
+    drive_to_free_space,
     find_objects_in_room,
     find_the_room_of_an_object,
 )
@@ -237,8 +237,8 @@ class FreeSpaceFinder:
 
     robot: AbstractRobot | None = None
     """
-    The robot to stand at the free spots, whose own bodies leave their place with it and
-    so occupy none; ``None`` if no robot stands in :attr:`world`.
+    The robot to stand at the free spots and put objects down; ``None`` if no robot
+    stands in :attr:`world`.
     """
 
     edge_margin: float = 0.05
@@ -259,29 +259,20 @@ class FreeSpaceFinder:
     has space for it.
     """
 
-    def standing_pose(self, location: SemanticAnnotation) -> Pose:
+    def standing_pose(self, location: SemanticAnnotation) -> Pose2D:
         """
         :param location: The place the robot is to stand at.
-        :return: A free spot for the robot's base: in ``location`` if it is a room, else
-            next to it.
+        :return: The free spot for the base of :attr:`robot` nearest the middle of
+            ``location``, facing it.
+        :raises NoRobotToStand: If :attr:`robot` is ``None``.
         :raises LocationWithoutBody: If ``location`` is neither a room nor has a body.
-        :raises NoFreeStandingPose: If no spot is free.
+        :raises NoFreeStandingPose: If ``location`` lies over no room's floor.
         """
-        robot_bodies = (
-            () if self.robot is None else tuple(self.robot.bodies_with_collision)
-        )
-        if isinstance(location, Room):
-            standing_pose = find_free_space_in_room(
-                type(location), self.world, robot_bodies=robot_bodies
-            )
-        elif isinstance(location, HasRootBody):
-            standing_pose = find_free_space_next_to(
-                robot_diameter=0.7,
-                semantic_annotation=location,
-                robot_bodies=robot_bodies,
-            )
-        else:
+        if self.robot is None:
+            raise NoRobotToStand(location=location)
+        if not isinstance(location, (Room, HasRootBody)):
             raise LocationWithoutBody(location=location)
+        standing_pose = drive_to_free_space(robot=self.robot, goal=location)
         if standing_pose is None:
             raise NoFreeStandingPose(location=location)
         return standing_pose
@@ -314,7 +305,7 @@ class FreeSpaceFinder:
                 robot_root=robot_root,
             )
         if not isinstance(location, HasSupportingSurface):
-            return self.standing_pose(location)
+            return self.standing_pose(location).pose
         free_pose = self.pose_on_first_free_surface(
             surfaces=self.world.get_semantic_annotations_by_type(location_type),
             placed_object=placed_object,
@@ -583,13 +574,12 @@ class ActionMapper:
             raise MissingActionArgument(
                 action=ActionType.NAVIGATE, argument=PayloadKey.LOCATION
             )
-        robot_access = self.context.get_extension(extension_type=RobotAccess)
         finder = FreeSpaceFinder(
             world=self.context.world,
-            robot=None if robot_access is None else robot_access.robot,
+            robot=self.context.require_extension(extension_type=RobotAccess).robot,
         )
         return a(PathPlanningNavigateAction)(
-            planar_goal_pose=Pose2D.from_pose(finder.standing_pose(location)),
+            planar_goal_pose=finder.standing_pose(location),
             obstacle_clearance=self.obstacle_clearance,
         )
 

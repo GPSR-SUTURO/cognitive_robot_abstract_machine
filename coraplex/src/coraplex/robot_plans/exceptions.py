@@ -124,6 +124,25 @@ class NoFreeStandingPose(DataclassException):
 
 
 @dataclass
+class NoRobotToStand(DataclassException):
+    """
+    Raised when a standing pose is asked for without the robot whose base decides where
+    it fits.
+    """
+
+    location: SemanticAnnotation
+    """
+    The place the robot was to stand at.
+    """
+
+    def error_message(self) -> str:
+        return f"No robot is given to stand at '{self.location.name}'."
+
+    def suggest_correction(self) -> str:
+        return "Give the free space finder the robot that is to stand there."
+
+
+@dataclass
 class ObjectNotGraspable(DataclassException):
     """
     Raised when a step is to pick up or put down an object the robot cannot grasp.

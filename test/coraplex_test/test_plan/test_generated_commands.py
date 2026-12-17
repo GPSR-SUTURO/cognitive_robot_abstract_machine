@@ -24,6 +24,7 @@ from coraplex.robot_plans.exceptions import (
     NoGraspFitsGripper,
     NoStandingPoseOnFloor,
     NoPersonFound,
+    NoRobotToStand,
     NothingToFind,
     ObjectNotGraspable,
     ObjectNotInRoom,
@@ -237,17 +238,19 @@ def saying(text: str, location: Room | None = None) -> PlannedAction:
 
 
 def test_actions_keep_their_order_and_fields(
-    payload: dict[str, Any], context: StatechartContext
+    payload: dict[str, Any], context_with_robot: StatechartContext
 ) -> None:
     """
     The actions of a plan keep the order, the kinds and the locations they were given in.
     """
-    command = GeneratedCommand.from_json(payload, "go there", context)
+    command = GeneratedCommand.from_json(payload, "go there", context_with_robot)
     plan = command.plans[0]
     say = payload[PayloadKey.PLANS][0][0]
-    [kitchen_annotation] = context.world.get_semantic_annotations_by_type(Kitchen)
-    [living_room_annotation] = context.world.get_semantic_annotations_by_type(
-        LivingRoom
+    [kitchen_annotation] = context_with_robot.world.get_semantic_annotations_by_type(
+        Kitchen
+    )
+    [living_room_annotation] = (
+        context_with_robot.world.get_semantic_annotations_by_type(LivingRoom)
     )
     talking, *drives = [action.action for action in plan.actions]
     assert type(talking) is TalkingAction
@@ -264,13 +267,13 @@ def test_actions_keep_their_order_and_fields(
 
 
 def test_navigation_keeps_the_obstacle_clearance_from_furniture(
-    payload: dict[str, Any], context: StatechartContext
+    payload: dict[str, Any], context_with_robot: StatechartContext
 ) -> None:
     """
     Each navigation of a plan keeps the plan's obstacle clearance from the furniture,
     so the robot does not graze it on the way.
     """
-    command = GeneratedCommand.from_json(payload, "go there", context)
+    command = GeneratedCommand.from_json(payload, "go there", context_with_robot)
     drives = command.plans[0].actions[1:]
     for drive in drives:
         assert (
@@ -280,29 +283,30 @@ def test_navigation_keeps_the_obstacle_clearance_from_furniture(
 
 
 def test_command_keeps_the_spoken_instruction(
-    payload: dict[str, Any], context: StatechartContext
+    payload: dict[str, Any], context_with_robot: StatechartContext
 ) -> None:
     """
     The command remembers the instruction its plans were written for.
     """
-    command = GeneratedCommand.from_json(payload, "go there", context)
+    command = GeneratedCommand.from_json(payload, "go there", context_with_robot)
     assert command.instruction == "go there"
 
 
 def test_navigation_drives_to_a_free_standing_pose_at_each_location(
-    payload: dict[str, Any], context: StatechartContext
+    payload: dict[str, Any], context_with_robot: StatechartContext
 ) -> None:
     """
     Each navigation drives to the free spot for the robot at the location it names.
     """
-    command = GeneratedCommand.from_json(payload, "go there", context)
+    [robot] = context_with_robot.world.get_semantic_annotations_by_type(HSRB)
+    command = GeneratedCommand.from_json(payload, "go there", context_with_robot)
     drives = command.plans[0].actions[1:]
     for drive in drives:
-        expected_target = FreeSpaceFinder(world=context.world).standing_pose(
-            drive.location
-        )
+        expected_target = FreeSpaceFinder(
+            world=context_with_robot.world, robot=robot
+        ).standing_pose(drive.location)
         target = drive.action._kwargs_["planar_goal_pose"]
-        assert numpy.allclose(target.to_np(), Pose2D.from_pose(expected_target).to_np())
+        assert numpy.allclose(target.to_np(), expected_target.to_np())
 
 
 def test_navigation_to_the_room_the_robot_stands_in_keeps_its_place(
@@ -393,7 +397,7 @@ def test_placing_in_a_room_needs_no_free_standing_spot(
     free spot for the robot to stand on, instead of reporting the named room as missing.
     """
     monkeypatch.setattr(
-        generated_commands, "find_free_space_in_room", lambda room_type, world: None
+        generated_commands, "drive_to_free_space", lambda *, robot, goal: None
     )
     with pytest.raises(NoFreeTopInRoom):
         PlannedAction.from_json(
@@ -439,14 +443,28 @@ def test_location_missing_from_the_world_raises(context: StatechartContext) -> N
 
 
 def test_standing_next_to_a_location_without_a_body_raises(
-    kitchen_environment_with_rooms: World,
+    context_with_robot: StatechartContext,
 ) -> None:
     """
     The robot cannot stand next to a location that has no body.
     """
+    [robot] = context_with_robot.world.get_semantic_annotations_by_type(HSRB)
     location = SemanticAnnotation(name=PrefixedName("somewhere"))
     with pytest.raises(LocationWithoutBody):
-        FreeSpaceFinder(world=kitchen_environment_with_rooms).standing_pose(location)
+        FreeSpaceFinder(world=context_with_robot.world, robot=robot).standing_pose(
+            location
+        )
+
+
+def test_standing_pose_without_a_robot_raises(
+    kitchen_environment_with_rooms: World,
+) -> None:
+    """
+    Without a robot there is no base to find a free spot for.
+    """
+    [kitchen] = kitchen_environment_with_rooms.get_semantic_annotations_by_type(Kitchen)
+    with pytest.raises(NoRobotToStand):
+        FreeSpaceFinder(world=kitchen_environment_with_rooms).standing_pose(kitchen)
 
 
 # %% Finding the person a step names
@@ -530,7 +548,7 @@ def find_person_step() -> dict[str, str]:
 
 
 def test_person_is_found_in_the_room_the_plan_drove_to(
-    context: StatechartContext,
+    context_with_robot: StatechartContext,
     people_in_both_rooms: dict[type[Room], Human],
     living_room_step: dict[str, str],
     find_person_step: dict[str, str],
@@ -543,13 +561,13 @@ def test_person_is_found_in_the_room_the_plan_drove_to(
     command = GeneratedCommand.from_json(
         {PayloadKey.PLANS: [[living_room_step, talking, find_person_step]]},
         "ask the person in the living room",
-        context,
+        context_with_robot,
     )
     assert command.plans[0].actions[-1].person is people_in_both_rooms[LivingRoom]
 
 
 def test_person_is_found_in_the_room_the_finding_names(
-    context: StatechartContext,
+    context_with_robot: StatechartContext,
     people_in_both_rooms: dict[type[Room], Human],
     living_room_step: dict[str, str],
     find_person_step: dict[str, str],
@@ -561,13 +579,13 @@ def test_person_is_found_in_the_room_the_finding_names(
     command = GeneratedCommand.from_json(
         {PayloadKey.PLANS: [[living_room_step, find_in_kitchen]]},
         "find the person in the kitchen",
-        context,
+        context_with_robot,
     )
     assert command.plans[0].actions[-1].person is people_in_both_rooms[Kitchen]
 
 
 def test_room_a_plan_drove_to_is_forgotten_once_it_goes_elsewhere(
-    context: StatechartContext,
+    context_with_robot: StatechartContext,
     people_in_both_rooms: dict[type[Room], Human],
     living_room_step: dict[str, str],
     find_person_step: dict[str, str],
@@ -579,13 +597,13 @@ def test_room_a_plan_drove_to_is_forgotten_once_it_goes_elsewhere(
     command = GeneratedCommand.from_json(
         {PayloadKey.PLANS: [[living_room_step, to_table, find_person_step]]},
         "find the person",
-        context,
+        context_with_robot,
     )
     assert command.plans[0].actions[-1].person is people_in_both_rooms[Kitchen]
 
 
 def test_room_a_plan_drove_to_does_not_affect_the_next_plan(
-    context: StatechartContext,
+    context_with_robot: StatechartContext,
     people_in_both_rooms: dict[type[Room], Human],
     living_room_step: dict[str, str],
     find_person_step: dict[str, str],
@@ -596,30 +614,30 @@ def test_room_a_plan_drove_to_does_not_affect_the_next_plan(
     command = GeneratedCommand.from_json(
         {PayloadKey.PLANS: [[living_room_step], [find_person_step]]},
         "go to the living room and find the person",
-        context,
+        context_with_robot,
     )
     assert command.plans[1].actions[0].person is people_in_both_rooms[Kitchen]
 
 
 def test_no_person_in_the_room_the_plan_drove_to_raises(
-    context: StatechartContext,
+    context_with_robot: StatechartContext,
     living_room_step: dict[str, str],
     find_person_step: dict[str, str],
 ) -> None:
     """
     A person in another room does not replace one missing in the room the plan drove to.
     """
-    with context.world.modify_world():
+    with context_with_robot.world.modify_world():
         Human.create_with_new_body_in_world(
             name="visitor",
-            world=context.world,
+            world=context_with_robot.world,
             world_root_T_self=HomogeneousTransformationMatrix.from_xyz_rpy(x=1, y=1),
         )
     with pytest.raises(NoPersonFound):
         GeneratedCommand.from_json(
             {PayloadKey.PLANS: [[living_room_step, find_person_step]]},
             "ask the person in the living room",
-            context,
+            context_with_robot,
         )
 
 
@@ -675,7 +693,7 @@ def test_finding_an_object_searches_the_room_it_stands_in(
 
 
 def test_finding_an_object_searches_the_room_the_plan_drove_to(
-    context: StatechartContext,
+    context_with_robot: StatechartContext,
     living_room_step: dict[str, str],
     find_apple_step: dict[str, str],
 ) -> None:
@@ -683,24 +701,24 @@ def test_finding_an_object_searches_the_room_the_plan_drove_to(
     Finding an object without naming a room searches the room the plan drove to, not the
     one the world model places the object in.
     """
-    [living_room_annotation] = context.world.get_semantic_annotations_by_type(
-        LivingRoom
+    [living_room_annotation] = (
+        context_with_robot.world.get_semantic_annotations_by_type(LivingRoom)
     )
 
     assert (
-        searched_room_after([living_room_step, find_apple_step], context)
+        searched_room_after([living_room_step, find_apple_step], context_with_robot)
         is living_room_annotation
     )
 
 
 def test_finding_an_object_searches_the_room_the_step_names(
-    context: StatechartContext,
+    context_with_robot: StatechartContext,
 ) -> None:
     """
     A room the finding step names is searched, not the room the plan drove to before.
     """
-    [living_room_annotation] = context.world.get_semantic_annotations_by_type(
-        LivingRoom
+    [living_room_annotation] = (
+        context_with_robot.world.get_semantic_annotations_by_type(LivingRoom)
     )
     steps = [
         {PayloadKey.ACTION: ActionType.NAVIGATE, PayloadKey.LOCATION: "kitchen"},
@@ -711,7 +729,7 @@ def test_finding_an_object_searches_the_room_the_step_names(
         },
     ]
 
-    assert searched_room_after(steps, context) is living_room_annotation
+    assert searched_room_after(steps, context_with_robot) is living_room_annotation
 
 
 def test_searching_keeps_the_obstacle_clearance_of_the_mapper(
