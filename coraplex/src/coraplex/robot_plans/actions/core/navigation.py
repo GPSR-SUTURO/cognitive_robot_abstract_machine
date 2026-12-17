@@ -276,6 +276,12 @@ class PathPlanningNavigateAction(
     parts reaching out past the base, such as a parked arm, pass them too.
     """
 
+    threshold: float = 0.04
+    """
+    Differs from :attr:`DrivesBase.threshold` in its default, which a localized real
+    base reaches at every waypoint without creeping on to the exact pose.
+    """
+
     floor_top_tolerance: float = 0.01
     """
     How far the top of a floor may lie above the robot's base, in m, for the robot to

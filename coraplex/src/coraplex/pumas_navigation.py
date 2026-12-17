@@ -23,7 +23,10 @@ from coraplex.exceptions import NavigationGoalNotHeard, NavigationTimedOut
 from coraplex.plans.executors import RealRobotPlanExecutor
 from coraplex.plans.plan_transformation import PlanTransformation
 from coraplex.robot_plans.actions.base import SequentialAction
-from coraplex.robot_plans.actions.core.navigation import NavigateAction
+from coraplex.robot_plans.actions.core.navigation import (
+    NavigateAction,
+    PathPlanningNavigateAction,
+)
 from coraplex.robot_plans.mixins import HasPlanarGoalPoseParameter
 from cramph.context import ContextExtension
 from cramph.data_types import ObservationStateValue
@@ -35,6 +38,7 @@ from giskardpy.motion_statechart.graph_node import (
 )
 from giskardpy.motion_statechart.ros_context import RosContextExtension
 from giskardpy.motion_statechart.tasks.cartesian_tasks import CartesianOrientation
+from krrood.patterns.called_positionally import called_positionally
 from krrood.patterns.classproperty import classproperty
 from krrood_spatial_math.spatial_types import Point3, Pose
 from semantic_digital_twin.adapters.ros.semdt_to_ros2_converters import (
@@ -132,6 +136,10 @@ class PumasNavigation(SucceedsOnObservingTrue, MotionStatechartNode):
 
     @classproperty
     def required_context_extensions(cls) -> tuple[type[ContextExtension], ...]:
+        """
+        :return: The extensions of a motion statechart node, and the ROS node to talk
+            to Pumas through and the control of the drives Giskard leaves to Pumas.
+        """
         return super().required_context_extensions + (
             RosContextExtension,
             ExternalDriveControl,
@@ -180,14 +188,21 @@ class PumasNavigation(SucceedsOnObservingTrue, MotionStatechartNode):
 
     def on_tick(self) -> ObservationStateValue | None:
         """
-        Publish the goal of Pumas as soon as Pumas listens; the observation of
+        Publish the goal of Pumas as soon as Pumas listens, unless the base already
+        stands within :attr:`position_threshold` of it; the observation of
         :meth:`build_artifacts` decides whether the base arrived.
 
         :raises NavigationGoalNotHeard: If Pumas does not listen within
             :attr:`timeout`.
         :raises NavigationTimedOut: If the base does not arrive within :attr:`timeout`.
         """
-        if not self.goal_sent and self.goal_publisher.get_subscription_count() > 0:
+        # A goal sent while the base already counts as arrived would outrun the stop
+        # this node sends when it ends, and Pumas would drive on unstopped.
+        if (
+            not self.goal_sent
+            and self.base_distance_to_goal() > self.position_threshold
+            and self.goal_publisher.get_subscription_count() > 0
+        ):
             self.goal_publisher.publish(self.create_goal_message())
             self.goal_sent = True
         self.ticks_since_start += 1
@@ -230,6 +245,20 @@ class PumasNavigation(SucceedsOnObservingTrue, MotionStatechartNode):
         """
         return self.world.transform(
             target_frame=self.world.root, spatial_object=self.goal_position
+        )
+
+    def base_distance_to_goal(self) -> float:
+        """
+        :return: How far the base stands from :attr:`goal_position` on the floor now,
+            in meters.
+        """
+        map_P_goal = self.goal_position_in_map_frame()
+        map_T_base = self.world.compute_forward_kinematics(
+            self.world.root, self.drive.child
+        )
+        return math.hypot(
+            float(map_P_goal.x) - float(map_T_base.x),
+            float(map_P_goal.y) - float(map_T_base.y),
         )
 
     def goal_facing_travel_direction(self) -> Pose:
@@ -328,10 +357,35 @@ class NavigateWithPumas(PlanTransformation[NavigateAction]):
     threshold of the turn on the spot.
     """
 
+    @called_positionally
     def is_applicable(self, plan_node: NavigateAction) -> bool:
         return True
 
+    @called_positionally
     def apply(self, plan_node: NavigateAction) -> None:
+        plan_node.statechart.replace(
+            node=plan_node,
+            replacement=PumasNavigateAction(
+                planar_goal_pose=plan_node.planar_goal_pose
+            ),
+        )
+
+
+@dataclass(kw_only=True)
+class PlanPathsWithPumas(PlanTransformation[PathPlanningNavigateAction]):
+    """
+    Puts a :class:`PumasNavigateAction` to the target of every
+    :class:`~coraplex.robot_plans.actions.core.navigation.PathPlanningNavigateAction` of
+    a plan in its place, before it plans its path: Pumas plans the path itself, around
+    the obstacles on its laser map, and drives it.
+    """
+
+    @called_positionally
+    def is_applicable(self, plan_node: PathPlanningNavigateAction) -> bool:
+        return True
+
+    @called_positionally
+    def apply(self, plan_node: PathPlanningNavigateAction) -> None:
         plan_node.statechart.replace(
             node=plan_node,
             replacement=PumasNavigateAction(
@@ -344,13 +398,18 @@ class NavigateWithPumas(PlanTransformation[NavigateAction]):
 class PumasPlanExecutor(RealRobotPlanExecutor):
     """
     Performs plans on the real robot with Pumas driving the base:
-    :attr:`plan_adaptations` is extended by :class:`NavigateWithPumas`.
+    :attr:`plan_adaptations` is extended by :class:`NavigateWithPumas` and
+    :class:`PlanPathsWithPumas`.
     """
 
     def __post_init__(self) -> None:
         """
-        Add :class:`NavigateWithPumas` to :attr:`plan_adaptations` before the executor
-        is set up.
+        Add :class:`NavigateWithPumas` and :class:`PlanPathsWithPumas` to
+        :attr:`plan_adaptations` before the executor is set up.
         """
-        self.plan_adaptations = [*self.plan_adaptations, NavigateWithPumas()]
+        self.plan_adaptations = [
+            *self.plan_adaptations,
+            NavigateWithPumas(),
+            PlanPathsWithPumas(),
+        ]
         super().__post_init__()

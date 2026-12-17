@@ -43,9 +43,9 @@ from coraplex.plans.context_extensions import RobotAccess
 from coraplex.plans.executors import (
     PhysicallySimulatedPlanExecutor,
     PlanExecutor,
-    RealRobotPlanExecutor,
 )
 from coraplex.plans.plan_transformation import PlanRewriting
+from coraplex.pumas_navigation import PumasPlanExecutor
 from coraplex.robot_plans.actions.core.navigation import FaceAtAction
 from coraplex.robot_plans.plan_transformations import DetectWithRoboKudo
 from coraplex.robot_plans.transformation_by_room import RoomVisitPlanner
@@ -135,6 +135,9 @@ class SceneName(StrEnum):
     DINING_TABLE = "dining_table"
     """The table in the bathroom, which the cereal stands on."""
 
+    CUPBOARD = "cupboard"
+    """The cupboard holding shelf layers, which stands open without its doors."""
+
     KITCHEN = "kitchen"
     """The kitchen, whose floor the person stands on."""
 
@@ -206,7 +209,7 @@ class SceneFile(PathEnumeration):
     BOWL = OBJECTS / "bowl.stl"
     """The mesh of the bowl."""
 
-    CUP = OBJECTS / "jeroen_cup_centered.stl"
+    CUP = OBJECTS / "jeroen_cup.stl"
     """The mesh of the cup."""
 
     SPOON = OBJECTS / "spoon.stl"
@@ -358,8 +361,8 @@ class GeneratedCommandDemonstration(RobotDemonstration):
     executor_type: type[PlanExecutor] = PhysicallySimulatedGraspingPlanExecutor
     """
     Runs the plan in MuJoCo, counting fingers that press on the milk as at rest, unless
-    it is :class:`~coraplex.plans.executors.RealRobotPlanExecutor`, which drives the real
-    HSR.
+    it is :class:`~coraplex.pumas_navigation.PumasPlanExecutor`, which drives the real
+    HSR, its base with Pumas.
     """
 
     collision_avoidance: bool = True
@@ -396,7 +399,7 @@ class GeneratedCommandDemonstration(RobotDemonstration):
                 annotation_type=Cup,
                 mesh_file=SceneFile.CUP,
                 surface_name=SceneName.COOKING_TABLE,
-                offset_x=-0.5,
+                offset_x=-0.2,
                 stands_at_front_edge=True,
             ),
             PlacedObject(
@@ -509,12 +512,29 @@ class GeneratedCommandDemonstration(RobotDemonstration):
         return world.is_kinematic_structure_entity_in_world_by_name(SceneName.MILK)
 
     def populate_scene(self, world: World) -> None:
-        """Puts the milk on the counter top, the :attr:`placed_objects` on their
-        furniture and a person in front of the kitchen window."""
+        """Takes the doors off the cupboard, and puts the milk on the counter top, the
+        :attr:`placed_objects` on their furniture and a person in front of the kitchen
+        window."""
+        self.remove_cupboard_doors(world=world)
         self.place_milk(world=world)
         for placed_object in self.placed_objects:
             self.place_object(placed_object=placed_object, world=world)
         self.place_person(world=world)
+
+    @staticmethod
+    def remove_cupboard_doors(*, world: World) -> None:
+        """
+        Take the doors off the cupboard, so that its shelf layers can be reached.
+
+        :param world: The kitchen.
+        """
+        cupboard = world.get_semantic_annotation_by_name(SceneName.CUPBOARD)
+        with world.modify_world():
+            for door in list(cupboard.doors):
+                cupboard.detach_door(door=door)
+                world.remove_semantic_annotation(door.handle)
+                world.remove_semantic_annotation(door)
+                world.remove_branch_from_world(door.root)
 
     def start_simulation(self, world: World) -> None:
         """Differs from :meth:`RobotDemonstration.start_simulation` in then
@@ -1044,7 +1064,7 @@ def main(
         written_instruction=instruction,
         listening_timeout=listening_timeout,
         executor_type=(
-            RealRobotPlanExecutor
+            PumasPlanExecutor
             if uses_real_robot
             else PhysicallySimulatedGraspingPlanExecutor
         ),

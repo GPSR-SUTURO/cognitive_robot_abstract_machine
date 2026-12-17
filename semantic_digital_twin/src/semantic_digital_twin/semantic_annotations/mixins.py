@@ -915,6 +915,15 @@ class HasDoors(PartWholeRelationship, Mixin):
     The doors of the semantic annotation.
     """
 
+    @synchronized_attribute_modification
+    def detach_door(self, *, door: Door) -> None:
+        """
+        Remove a door from :attr:`doors`, leaving the door itself in the world.
+
+        :param door: The door, one of :attr:`doors`.
+        """
+        self.doors.remove(door)
+
 
 @dataclass(eq=False)
 class HasHandle(IsGraspable, PartWholeRelationship, Mixin):
