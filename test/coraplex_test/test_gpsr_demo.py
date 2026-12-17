@@ -7,6 +7,7 @@ from __future__ import annotations
 # %% Imports
 import importlib.util
 import sys
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -40,6 +41,7 @@ from semantic_digital_twin.collision_checking.gripped_object_rules import (
     AllowCollisionWithGrippedObjects,
 )
 from semantic_digital_twin.datastructures.prefixed_name import PrefixedName
+from semantic_digital_twin.predefined_maps.kitchen_environment import KitchenEnvironment
 from semantic_digital_twin.reasoning.queries import (
     find_objects_in_room,
     find_the_room_of_an_object,
@@ -48,10 +50,13 @@ from semantic_digital_twin.robots.hsrb import HSRB
 from semantic_digital_twin.robots.robot_parts import AbstractRobot
 from semantic_digital_twin.semantic_annotations.mixins import IsPerceivable
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
+    Door,
+    Handle,
     Human,
     Kitchen,
     LivingRoom,
     Room,
+    ShelfLayer,
 )
 from semantic_digital_twin.world import World
 from semantic_digital_twin.world_description.connections import (
@@ -381,6 +386,41 @@ def test_every_room_holds_an_object(demonstration_world: World) -> None:
         type(room)
         for room in demonstration_world.get_semantic_annotations_by_type(Room)
     }
+
+
+def test_the_cupboard_is_open_and_keeps_its_shelf_layers(
+    gpsr_demo: ModuleType, demonstration_world: World
+) -> None:
+    """
+    Neither the scene nor a copy of it holds the cupboard's doors and their handles,
+    while the shelf layers behind them stay.
+    """
+    [kitchen_cupboard, *cupboards] = [
+        world.get_semantic_annotation_by_name(gpsr_demo.SceneName.CUPBOARD)
+        for world in (
+            KitchenEnvironment().create_world(),
+            demonstration_world,
+            deepcopy(demonstration_world),
+        )
+    ]
+    removed_names = {
+        part.root.name
+        for door in kitchen_cupboard.doors
+        for part in (door, door.handle)
+    }
+    assert removed_names
+    for cupboard in cupboards:
+        assert cupboard.doors == []
+        assert removed_names.isdisjoint(body.name for body in cupboard._world.bodies)
+        assert removed_names.isdisjoint(
+            annotation.root.name
+            for annotation in cupboard._world.get_semantic_annotations_by_type(
+                (Door, Handle)
+            )
+        )
+        assert [layer.name for layer in cupboard.get_objects_of_type(ShelfLayer)] == [
+            layer.name for layer in kitchen_cupboard.get_objects_of_type(ShelfLayer)
+        ]
 
 
 def test_objects_are_perceivable_and_stand_on_their_surfaces(

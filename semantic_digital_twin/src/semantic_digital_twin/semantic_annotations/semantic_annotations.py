@@ -57,6 +57,7 @@ from semantic_digital_twin.semantic_annotations.mixins import (
     HasGraspFromAboveByDefault,
     HasSeatPlaces,
 )
+from semantic_digital_twin.grasping.axial_grasp import AxialGrasp
 from semantic_digital_twin.grasping.grasp_candidates import GraspCandidate
 from semantic_digital_twin.grasping.grasp_strategies import (
     GraspABar,
@@ -1040,6 +1041,22 @@ class Cup(HasHandle, HasRim, DrinkingContainer, IsPerceivable):
         the root body's z-axis, along which the cup stands upright, however wide it is.
         """
         return Vector3.Z()
+
+    def default_grasp_candidates(self) -> list[GraspCandidate]:
+        """
+        Unlike :meth:`~semantic_digital_twin.semantic_annotations.mixins.HasDrawnGraspsByDefault.default_grasp_candidates`,
+        grasps around the middle of the cup from evenly spaced sides, so that one
+        approaches it nearly straight from wherever the robot stands.
+        """
+        position = GraspAroundTheMiddle().position.lower
+        return [
+            AxialGrasp(position=position, angle=float(angle)).grasp_candidate(
+                graspable=self
+            )
+            for angle in np.linspace(
+                0, 2 * np.pi, self.grasp_candidate_count, endpoint=False
+            )
+        ]
 
 
 @dataclass(eq=False)

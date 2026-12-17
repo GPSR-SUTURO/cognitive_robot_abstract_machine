@@ -472,6 +472,25 @@ def test_a_cup_is_grasped_from_the_side_at_the_middle_of_its_axis(wide_cup):
         )
 
 
+def test_a_cup_is_approached_from_evenly_spaced_sides(wide_cup):
+    """
+    One grasp approaches the cup straight along its y-axis, and neighbouring grasps are
+    equally far apart.
+    """
+    approaches = np.array(
+        [axes_of(grasp.grasp_pose)[:, 0][:2] for grasp in wide_cup.grasp_candidates()]
+    )
+
+    angles = np.arctan2(approaches[:, 1], approaches[:, 0])
+    half_count = wide_cup.grasp_candidate_count // 2
+    np.testing.assert_allclose(approaches[half_count], [0, 1], atol=1e-9)
+    np.testing.assert_allclose(
+        np.diff(np.unwrap(angles)),
+        2 * np.pi / wide_cup.grasp_candidate_count,
+        atol=1e-9,
+    )
+
+
 # %% cutlery grasp poses
 
 

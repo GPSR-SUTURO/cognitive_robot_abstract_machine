@@ -133,6 +133,9 @@ class SceneName(StrEnum):
     DINING_TABLE = "dining_table"
     """The table in the bathroom, which the cereal stands on."""
 
+    CUPBOARD = "cupboard"
+    """The cupboard holding shelf layers, which stands open without its doors."""
+
     KITCHEN = "kitchen"
     """The kitchen, whose floor the person stands on."""
 
@@ -394,7 +397,7 @@ class GeneratedCommandDemonstration(RobotDemonstration):
                 annotation_type=Cup,
                 mesh_file=SceneFile.CUP,
                 surface_name=SceneName.COOKING_TABLE,
-                offset_x=-0.5,
+                offset_x=-0.2,
                 stands_at_front_edge=True,
             ),
             PlacedObject(
@@ -506,12 +509,29 @@ class GeneratedCommandDemonstration(RobotDemonstration):
         return world.is_kinematic_structure_entity_in_world_by_name(SceneName.MILK)
 
     def populate_scene(self, world: World) -> None:
-        """Puts the milk on the counter top, the :attr:`placed_objects` on their
-        furniture and a person in front of the kitchen window."""
+        """Takes the doors off the cupboard, and puts the milk on the counter top, the
+        :attr:`placed_objects` on their furniture and a person in front of the kitchen
+        window."""
+        self.remove_cupboard_doors(world=world)
         self.place_milk(world=world)
         for placed_object in self.placed_objects:
             self.place_object(placed_object=placed_object, world=world)
         self.place_person(world=world)
+
+    @staticmethod
+    def remove_cupboard_doors(*, world: World) -> None:
+        """
+        Take the doors off the cupboard, so that its shelf layers can be reached.
+
+        :param world: The kitchen.
+        """
+        cupboard = world.get_semantic_annotation_by_name(SceneName.CUPBOARD)
+        with world.modify_world():
+            for door in list(cupboard.doors):
+                cupboard.detach_door(door=door)
+                world.remove_semantic_annotation(door.handle)
+                world.remove_semantic_annotation(door)
+                world.remove_branch_from_world(door.root)
 
     def start_simulation(self, world: World) -> None:
         """Differs from :meth:`RobotDemonstration.start_simulation` in then
@@ -1005,12 +1025,12 @@ class InstructionPointDemonstration(GeneratedCommandDemonstration):
 
 
 def main(
-    uses_real_robot: bool = True,
+    uses_real_robot: bool = False,
     headless: bool = False,
     perceives: bool = True,
     instruction: str | None = None,
     plan_model_path: Path = Path(
-        "/home/suturo/Downloads/plan-q4.gguf"
+        "/home/hanna/SUTURO_Master/nlp_llm/plan-q4.gguf"
     ),  # /home/hanna/SUTURO_Master/nlp_llm/ # /home/suturo/Downloads
     listening_timeout: float = 30.0,
 ) -> World:
