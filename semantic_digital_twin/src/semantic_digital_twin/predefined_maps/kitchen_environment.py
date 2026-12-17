@@ -1036,7 +1036,7 @@ class KitchenEnvironment(WorldSource):
                     x=2.317, y=2.2245, z=0.2
                 ),
             )
-            for shape in trash_can.root.visual.shapes:
+            for shape in trash_can_living_room.root.visual.shapes:
                 shape.color = Color.GRAY()
 
             # %% Refrigerator

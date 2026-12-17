@@ -42,7 +42,8 @@ from semantic_digital_twin.reasoning.queries import drive_to_free_space
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     Floor,
     Kitchen,
-    Sofa, LivingRoom,
+    Sofa,
+    LivingRoom,
 )
 from semantic_digital_twin.specifications.robots import RobotSpecification
 from semantic_digital_twin.specifications.worlds import WorldSpecification
@@ -163,11 +164,9 @@ class KitchenNavigationDemonstration(RobotDemonstration):
         [second_goal_annotation] = context.world.get_semantic_annotations_by_type(
             self.second_goal_type
         )
-        first_goal = drive_to_free_space(
-            robot=robot, goal=first_goal_annotation, margin=self.obstacle_clearance
-        )
+        first_goal = drive_to_free_space(robot=robot, goal=first_goal_annotation)
         second_goal = drive_to_free_space(
-            robot=robot, goal=second_goal_annotation, margin=self.obstacle_clearance
+            robot=robot, goal=second_goal_annotation, start=first_goal.position
         )
         head_forward = JointState(
             connections=[context.world.get_connection_by_name(HSRBJoint.HEAD_PAN)],

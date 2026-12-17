@@ -12,6 +12,7 @@ from krrood.inheritance_path_length import (
 
 from krrood.entity_query_language.factories import not_, set_of, type_
 import math
+import numpy as np
 from krrood.entity_query_language.factories import (
     variable_from,
     entity,
@@ -256,14 +257,24 @@ def find_room(room: Room, world: World) -> (float, float):
 
 
 def drive_to_free_space(
-    *, robot: AbstractRobot, goal: SemanticAnnotation, margin: float = 0.1
+    *,
+    robot: AbstractRobot,
+    goal: SemanticAnnotation,
+    start: Point2 | None = None,
+    margin: float = 0.2,
+    tolerance: float = 0.2,
 ) -> Pose2D | None:
     """
-    Finds where the robot's base can stand nearest the middle of a goal, facing it.
+    Finds where the robot's base can stand near the middle of a goal, facing it: of the
+    free spots at most ``tolerance`` farther from that middle than the nearest one, the
+    spot nearest ``start``.
 
     :param robot: A robot with a mobile base, whose size decides where it fits.
     :param goal: The annotation to drive to, such as a room or a table.
+    :param start: Where the robot comes from; ``None`` for where its base stands now.
     :param margin: How far, beyond its radius, the base is to keep from obstacles.
+    :param tolerance: How much farther from the goal's middle than the nearest free
+        spot the chosen spot may be, in meters.
     :return: The pose on the floor of the room the goal's middle lies over, or None if
         it lies over no room's floor.
     :raises MissingMobileBaseError: If the robot has no mobile base.
@@ -284,12 +295,20 @@ def drive_to_free_space(
     )
     if goal_room is None:
         return None
+    if start is None:
+        base_position = robot.root.global_pose.position
+        start = Point2(base_position.x, base_position.y, reference_frame=world.root)
+    start_coordinates = world.transform(start, world.root).to_np()[:2]
     free_space = goal_room.floor.navigable_space(robot=robot, margin=margin)
-    position = world.transform(
-        free_space.nearest_free_point(
-            point=Point2(middle.x, middle.y, reference_frame=world.root)
+    position = min(
+        (
+            world.transform(candidate, world.root)
+            for candidate in free_space.nearly_nearest_free_points(
+                point=Point2(middle.x, middle.y, reference_frame=world.root),
+                tolerance=tolerance,
+            )
         ),
-        world.root,
+        key=lambda candidate: np.linalg.norm(candidate.to_np()[:2] - start_coordinates),
     )
     return Pose2D(
         position,
@@ -377,7 +396,3 @@ def closest_object_in_a_room(
             ignore_dimension=ignore_dimension,
         )
     )
-
-# world = KitchenEnvironment().create_world()
-#
-# print(world.get_semantic_annotations_by_type(LivingRoom)[0].bodies[0].global_pose)
