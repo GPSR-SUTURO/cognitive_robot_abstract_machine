@@ -247,7 +247,7 @@ class FloorToTrashCanDemonstration(RobotDemonstration):
         Unlike :meth:`RobotDemonstration.populate_scene`, moves the trash can to
         :attr:`trash_can_spot` and stands the milk on the floor at :attr:`milk_start`.
         """
-        [trash_can] = world.get_semantic_annotations_by_type(TrashCan)
+        [trash_can, *_] = world.get_semantic_annotations_by_type(TrashCan)
         with world.modify_world():
             world.remove_connection(trash_can.root.parent_connection)
             world.add_connection(
@@ -293,7 +293,7 @@ class FloorToTrashCanDemonstration(RobotDemonstration):
         hsrb = context.require_extension(RobotAccess).robot
         [arm] = hsrb.all_arms
         [milk] = world.get_semantic_annotations_by_type(Milk)
-        [trash_can] = world.get_semantic_annotations_by_type(TrashCan)
+        [trash_can, *_] = world.get_semantic_annotations_by_type(TrashCan)
         [grasp] = GraspsByCloseness(
             milk, Pose(reference_frame=hsrb.root), number_of_grasps=1
         )()

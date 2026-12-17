@@ -493,7 +493,7 @@ class KitchenScene:
 
         :param world: The scene, which holds no robot yet.
         """
-        [trash_can] = world.get_semantic_annotations_by_type(TrashCan)
+        [trash_can, *_] = world.get_semantic_annotations_by_type(TrashCan)
         with world.modify_world():
             world.remove_connection(trash_can.root.parent_connection)
             world.add_connection(

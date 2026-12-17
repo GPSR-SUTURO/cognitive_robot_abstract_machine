@@ -5,8 +5,9 @@ The queries over the semantic annotations of a world.
 from __future__ import annotations
 
 import math
-import pytest
 import os
+
+import pytest
 
 from semantic_digital_twin.adapters.urdf import URDFParser
 from semantic_digital_twin.predefined_maps.kitchen_environment import (
@@ -20,26 +21,26 @@ from semantic_digital_twin.reasoning.queries import (
     annotation_class_by_label,
     sort_annotations_by_volume,
     find_room,
-    find_free_space_in_room,
-    find_free_space_next_to,
     find_objects_in_room,
     find_the_room_of_an_object,
     closest_object_in_a_room,
+    drive_to_free_space,
 )
 from semantic_digital_twin.reasoning.reasoner import CaseReasoner
 from semantic_digital_twin.reasoning.world_reasoner import WorldReasoner
 from semantic_digital_twin.semantic_annotations.semantic_annotations import *
 from semantic_digital_twin.world import World
-from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix
+from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix, Point2
 from semantic_digital_twin.datastructures.prefixed_name import PrefixedName
 from semantic_digital_twin.world_description.connections import (
-    FixedConnection,
     PrismaticConnection,
     RevoluteConnection,
 )
-from semantic_digital_twin.world_description.geometry import Box, Color, Scale
-from semantic_digital_twin.world_description.shape_collection import ShapeCollection
-from semantic_digital_twin.world_description.world_entity import Body
+from semantic_digital_twin.robots.hsrb import HSRB
+from semantic_digital_twin.world_description.geometry import (
+    Color,
+    VolumetricBoundingBox,
+)
 
 
 def test_load_environment_returns_world():
@@ -323,99 +324,6 @@ def test_find_room(kitchen_environment_with_rooms: World):
     assert find_room(LivingRoom, kitchen_environment_with_rooms) == (10.0, 10.0)
 
 
-def test_find_free_space_in_room(kitchen_environment_with_rooms: World) -> None:
-    """
-    Tests the find_free_space_in_room function by verifying the coordinates of the free
-    space in the room near the center.
-    """
-    world = kitchen_environment_with_rooms
-
-    free_pose_kitchen = find_free_space_in_room(Kitchen, world)
-    free_pose_living_room = find_free_space_in_room(LivingRoom, world)
-
-    assert (float(free_pose_kitchen.x), float(free_pose_kitchen.y)) == pytest.approx(
-        find_room(Kitchen, world)
-    )
-    assert (
-        float(free_pose_living_room.x),
-        float(free_pose_living_room.y),
-    ) != pytest.approx(find_room(LivingRoom, world))
-    assert (float(free_pose_living_room.x), float(free_pose_living_room.y)) == (
-        10.6,
-        10,
-    )
-
-
-def test_find_free_space_next_to(kitchen_environment_with_rooms) -> None:
-    """
-    Tests the find_free_space_next_to function by verifying the coordinates of the free
-    space near a given object.
-    """
-    robot_diameter = 0.5
-    fruits_table = kitchen_environment_with_rooms.get_semantic_annotation_by_name(
-        "fruit_table"
-    )
-    sofa = kitchen_environment_with_rooms.get_semantic_annotation_by_name("sofa")
-
-    assert (
-        (
-            find_free_space_next_to(fruits_table, robot_diameter=robot_diameter).x,
-            (find_free_space_next_to(fruits_table, robot_diameter=robot_diameter).y),
-        )
-    ) == (2.3, 1)
-    assert (
-        (
-            find_free_space_next_to(sofa, robot_diameter=robot_diameter).x,
-            (find_free_space_next_to(sofa, robot_diameter=robot_diameter).y),
-        )
-    ) == (10.6, 10)
-
-
-# %% the robot leaving the place it stands on
-
-
-@pytest.fixture
-def body_standing_in_the_kitchen_centre(kitchen_environment_with_rooms: World) -> Body:
-    """
-    A 40 cm wide body standing at the centre of the kitchen, the way a robot does.
-    """
-    world = kitchen_environment_with_rooms
-    room_x, room_y = find_room(Kitchen, world)
-    body = Body(name=PrefixedName("standing_robot"))
-    shapes = ShapeCollection([Box(scale=Scale(0.4, 0.4, 1.0))], reference_frame=body)
-    body.collision, body.visual = shapes, shapes
-    with world.modify_world():
-        world.add_body(body)
-        world.add_connection(
-            FixedConnection(
-                parent=world.root,
-                child=body,
-                parent_T_connection_expression=HomogeneousTransformationMatrix.from_xyz_rpy(
-                    room_x, room_y, 0.5, reference_frame=world.root
-                ),
-            )
-        )
-    return body
-
-
-def test_a_robot_does_not_keep_itself_from_the_place_it_stands_on(
-    kitchen_environment_with_rooms: World, body_standing_in_the_kitchen_centre: Body
-) -> None:
-    """
-    The robot leaves the place it stands on when it drives to a free one, so that place
-    is free for it.
-    """
-    world = kitchen_environment_with_rooms
-
-    free_pose = find_free_space_in_room(
-        Kitchen, world, robot_bodies=(body_standing_in_the_kitchen_centre,)
-    )
-
-    assert (float(free_pose.x), float(free_pose.y)) == pytest.approx(
-        find_room(Kitchen, world)
-    )
-
-
 # %% finding objects in rooms
 
 
@@ -570,3 +478,91 @@ def test_closest_object_in_a_room_orders_several_types_together():
     assert ordered == [
         world.get_semantic_annotation_by_name(name) for name in expected_names
     ]
+
+
+# %% driving to free space
+
+
+@pytest.fixture
+def rooms_with_hsr(
+    kitchen_environment_with_rooms: World, hsr_world_copy: World
+) -> tuple[World, HSRB]:
+    """
+    The world of :func:`kitchen_environment_with_rooms` with the HSR standing at its
+    origin, outside the living room.
+    """
+    world = kitchen_environment_with_rooms
+    world.merge_world(hsr_world_copy)
+    [robot] = world.get_semantic_annotations_by_type(HSRB)
+    return world, robot
+
+
+def sofa_box(world: World) -> VolumetricBoundingBox:
+    """
+    :return: The bounding box of the sofa in the middle of the living room.
+    """
+    [sofa] = world.get_semantic_annotations_by_type(Sofa)
+    return sofa.as_bounding_box_collection_in_frame(world.root).bounding_box()
+
+
+@pytest.mark.parametrize(
+    "start_x, parks_west_of_the_sofa", [(8.0, True), (12.0, False)]
+)
+def test_robot_parks_on_the_side_of_an_obstacle_it_comes_from(
+    rooms_with_hsr: tuple[World, HSRB], start_x: float, parks_west_of_the_sofa: bool
+) -> None:
+    """
+    Of the spots around the sofa in the living room's middle, all equally near that
+    middle, the robot parks at the one on the side it comes from.
+    """
+    world, robot = rooms_with_hsr
+    [living_room] = world.get_semantic_annotations_by_type(LivingRoom)
+    sofa = sofa_box(world)
+
+    parking_pose = drive_to_free_space(
+        robot=robot,
+        goal=living_room,
+        start=Point2(start_x, float(sofa.center.y), reference_frame=world.root),
+        margin=0.1,
+    )
+
+    if parks_west_of_the_sofa:
+        assert float(parking_pose.x) < sofa.min_x
+    else:
+        assert float(parking_pose.x) > sofa.max_x
+
+
+def test_robot_parks_on_the_side_of_an_obstacle_where_it_stands(
+    rooms_with_hsr: tuple[World, HSRB],
+) -> None:
+    """
+    Without a start, the robot parks on the side of the sofa its base stands on.
+    """
+    world, robot = rooms_with_hsr
+    [living_room] = world.get_semantic_annotations_by_type(LivingRoom)
+    sofa = sofa_box(world)
+    robot.root.parent_connection.origin = HomogeneousTransformationMatrix.from_xyz_rpy(
+        12.0, float(sofa.center.y), 0, reference_frame=world.root
+    )
+
+    parking_pose = drive_to_free_space(robot=robot, goal=living_room, margin=0.1)
+
+    assert float(parking_pose.x) > sofa.max_x
+
+
+def test_parked_base_keeps_the_margin_from_an_obstacle(
+    rooms_with_hsr: tuple[World, HSRB],
+) -> None:
+    """
+    The edge of the parked base stays the margin away from the sofa it parks at.
+    """
+    world, robot = rooms_with_hsr
+    [living_room] = world.get_semantic_annotations_by_type(LivingRoom)
+    sofa = sofa_box(world)
+    margin = 0.1
+
+    parking_pose = drive_to_free_space(robot=robot, goal=living_room, margin=margin)
+
+    gap_x = max(sofa.min_x - float(parking_pose.x), float(parking_pose.x) - sofa.max_x)
+    gap_y = max(sofa.min_y - float(parking_pose.y), float(parking_pose.y) - sofa.max_y)
+    assert max(gap_x, gap_y) == pytest.approx(robot.mobile_base.base_radius + margin)

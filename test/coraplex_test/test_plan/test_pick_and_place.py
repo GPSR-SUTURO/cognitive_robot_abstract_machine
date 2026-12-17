@@ -366,7 +366,7 @@ def test_dropping_into_a_trash_can_lets_go_above_its_rim(
     context: StatechartContext, milk: Milk
 ) -> None:
     world = context.world
-    [trash_can] = world.get_semantic_annotations_by_type(TrashCan)
+    [trash_can, *_] = world.get_semantic_annotations_by_type(TrashCan)
 
     placing = ActionMapper(context=context).create_placing(
         named_object=milk, location_type=TrashCan, location=trash_can

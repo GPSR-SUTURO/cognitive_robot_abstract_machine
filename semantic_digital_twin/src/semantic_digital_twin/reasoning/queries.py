@@ -12,6 +12,7 @@ from krrood.inheritance_path_length import (
 
 from krrood.entity_query_language.factories import not_, set_of, type_
 import math
+import numpy as np
 from krrood.entity_query_language.factories import (
     variable_from,
     entity,
@@ -22,17 +23,16 @@ from krrood.entity_query_language.factories import (
 from krrood.entity_query_language.query.query import Entity
 from krrood.entity_query_language.predicate import symbolic_function, length
 from krrood.utils import recursive_subclasses
-from krrood_spatial_math.spatial_types import Vector3
+from krrood_spatial_math.spatial_types import Vector3, Pose2D, Point2
 from semantic_digital_twin.predefined_maps.kitchen_environment import KitchenEnvironment
 
 from semantic_digital_twin.reasoning.predicates import (
     SupportedBy,
     Supports,
-    PlaceIsOccupied,
     compute_euclidean_planar_distance,
     OverFloorPlan,
-    GrowingCircleSearch,
 )
+from semantic_digital_twin.robots.robot_parts import AbstractRobot
 from semantic_digital_twin.semantic_annotations.mixins import (
     HasSupportingSurface,
     IsPerceivable,
@@ -40,7 +40,6 @@ from semantic_digital_twin.semantic_annotations.mixins import (
 )
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     Room,
-    Floor,
     Sofa,
     Table,
     Shelf,
@@ -50,10 +49,9 @@ from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     LivingRoom,
 )
 from semantic_digital_twin.world import World
-from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix, Pose
+from krrood_spatial_math.spatial_types import Pose
 from semantic_digital_twin.world_description.geometry import (
     Color,
-    VolumetricBoundingBox,
 )
 from semantic_digital_twin.world_description.world_entity import (
     Body,
@@ -258,165 +256,64 @@ def find_room(room: Room, world: World) -> (float, float):
 # %% free space for the robot
 
 
-def find_free_space_in_room(
-    room_type: type[Room],
-    world: World,
-    robot_diameter: float = 0.5,
-    robot_height: float = 1.35,
-    radius_step: float = 0.1,
-    maximum_radius: float = 3.0,
-    preferred_point: Pose | None = None,
+def drive_to_free_space(
     *,
-    robot_bodies: tuple[Body, ...] = (),
-) -> Pose | None:
+    robot: AbstractRobot,
+    goal: SemanticAnnotation,
+    start: Point2 | None = None,
+    margin: float = 0.2,
+    tolerance: float = 0.2,
+) -> Pose2D | None:
     """
-    Finds the place nearest to the pose :func:`find_room` gives for a room where a robot
-    fits without touching anything, within that room. Of equally near places, the one
-    nearest to the preferred point wins.
+    Finds where the robot's base can stand near the middle of a goal, facing it: of the
+    free spots at most ``tolerance`` farther from that middle than the nearest one, the
+    spot nearest ``start``.
 
-    :param room_type: The type of the room to stand in.
-    :param world: The world holding the room.
-    :param robot_diameter: The diameter of the robot's footprint, in m.
-    :param robot_height: The height of the robot, in m.
-    :param radius_step: See :attr:`GrowingCircleSearch.radius_step`.
-    :param maximum_radius: See :attr:`GrowingCircleSearch.maximum_radius`.
-    :param preferred_point: See :attr:`GrowingCircleSearch.preferred_point`.
-    :param robot_bodies: The bodies of the robot that is to stand there, which leave
-        their place with it and so occupy none.
-    :return: The pose of the robot's base on the floor, or None if no place within the
-        maximum radius is free.
+    :param robot: A robot with a mobile base, whose size decides where it fits.
+    :param goal: The annotation to drive to, such as a room or a table.
+    :param start: Where the robot comes from; ``None`` for where its base stands now.
+    :param margin: How far, beyond its radius, the base is to keep from obstacles.
+    :param tolerance: How much farther from the goal's middle than the nearest free
+        spot the chosen spot may be, in meters.
+    :return: The pose on the floor of the room the goal's middle lies over, or None if
+        it lies over no room's floor.
+    :raises MissingMobileBaseError: If the robot has no mobile base.
     """
-    [room] = world.get_semantic_annotations_by_type(room_type)
-    room_x, room_y = find_room(room_type, world)
-    free_center = _nearest_free_robot_center(
-        GrowingCircleSearch(
-            center=Pose.from_xyz_rpy(
-                room_x, room_y, robot_height / 2, reference_frame=world.root
-            ),
-            radius_step=radius_step,
-            maximum_radius=maximum_radius,
-            preferred_point=preferred_point,
-        ),
-        room,
-        world,
-        robot_diameter,
-        robot_height,
-        robot_bodies,
-    )
-    if free_center is None:
-        return None
-    return Pose.from_xyz_rpy(
-        float(free_center.x), float(free_center.y), 0, reference_frame=world.root
-    )
-
-
-def find_free_space_next_to(
-    semantic_annotation: HasRootBody,
-    robot_diameter: float = 0.5,
-    robot_height: float = 1.35,
-    radius_step: float = 0.1,
-    maximum_radius: float = 3.0,
-    preferred_point: Pose | None = None,
-    *,
-    robot_bodies: tuple[Body, ...] = (),
-) -> Pose | None:
-    """
-    Finds the place nearest to a semantic annotation where a robot fits without touching
-    anything, within the annotation's room, facing the annotation. Of equally near
-    places, the one nearest to the preferred point wins.
-
-    :param semantic_annotation: The annotation to drive to, such as a table.
-    :param robot_diameter: The diameter of the robot's footprint, in m.
-    :param robot_height: The height of the robot, in m.
-    :param radius_step: See :attr:`GrowingCircleSearch.radius_step`.
-    :param maximum_radius: See :attr:`GrowingCircleSearch.maximum_radius`.
-    :param preferred_point: See :attr:`GrowingCircleSearch.preferred_point`.
-    :param robot_bodies: The bodies of the robot that is to stand there, which leave
-        their place with it and so occupy none.
-    :return: The pose of the robot's base on the floor, or None if no place within the
-        maximum radius is free.
-    """
-    world = semantic_annotation._world
-    target = semantic_annotation.root.global_pose
-    target_x, target_y = float(target.x), float(target.y)
-    free_center = _nearest_free_robot_center(
-        GrowingCircleSearch(
-            center=Pose.from_xyz_rpy(
-                target_x, target_y, robot_height / 2, reference_frame=world.root
-            ),
-            radius_step=radius_step,
-            maximum_radius=maximum_radius,
-            preferred_point=preferred_point,
-        ),
-        find_the_room_of_an_object(semantic_annotation),
-        world,
-        robot_diameter,
-        robot_height,
-        robot_bodies,
-    )
-    if free_center is None:
-        return None
-    free_x, free_y = float(free_center.x), float(free_center.y)
-    return Pose.from_xyz_rpy(
-        free_x,
-        free_y,
-        0,
-        yaw=math.atan2(target_y - free_y, target_x - free_x),
-        reference_frame=world.root,
-    )
-
-
-def _nearest_free_robot_center(
-    search: GrowingCircleSearch,
-    room: Room | None,
-    world: World,
-    robot_diameter: float,
-    robot_height: float,
-    robot_bodies: tuple[Body, ...],
-) -> Pose | None:
-    """
-    :param search: The poses to try, in the order to try them.
-    :param room: The room the robot has to stay in, or None to stand anywhere.
-    :param world: The world whose bodies the robot must not touch.
-    :param robot_diameter: The diameter of the robot's footprint, in m.
-    :param robot_height: The height of the robot, in m.
-    :param robot_bodies: The bodies of the robot, which it may stand in.
-    :return: The first pose of the search at which a robot centred there touches
-        nothing but the floor, or None if there is none.
-    """
-    half_width = robot_diameter / 2
-    robot_box = VolumetricBoundingBox(
-        -half_width,
-        -half_width,
-        -robot_height / 2,
-        half_width,
-        half_width,
-        robot_height / 2,
-        HomogeneousTransformationMatrix(reference_frame=world.root),
-    )
-    floor_bodies = [
-        body
-        for floor in world.get_semantic_annotations_by_type(Floor)
-        for body in floor.bodies
-    ]
-    robot_center = variable(Pose, list(search))
-    conditions = (
-        []
-        if room is None
-        else [OverFloorPlan(pose=robot_center, floor=room.floor.root)]
-    )
-    conditions.append(
-        not_(
-            PlaceIsOccupied(
-                box=robot_box,
-                pose=robot_center,
-                world=world,
-                allowed_bodies=[*floor_bodies, *robot_bodies],
+    world = goal._world
+    middle = goal.as_bounding_box_collection_in_frame(world.root).bounding_box().center
+    room = variable(Room, world.semantic_annotations)
+    goal_room = next(
+        an(
+            entity(room).where(
+                OverFloorPlan(
+                    pose=Pose(position=middle, reference_frame=world.root),
+                    floor=room.floor.root,
+                )
             )
-        )
+        ).evaluate(),
+        None,
     )
-    query = an(entity(robot_center).where(*conditions))
-    return next(query.evaluate(), None)
+    if goal_room is None:
+        return None
+    if start is None:
+        base_position = robot.root.global_pose.position
+        start = Point2(base_position.x, base_position.y, reference_frame=world.root)
+    start_coordinates = world.transform(start, world.root).to_np()[:2]
+    free_space = goal_room.floor.navigable_space(robot=robot, margin=margin)
+    position = min(
+        (
+            world.transform(candidate, world.root)
+            for candidate in free_space.nearly_nearest_free_points(
+                point=Point2(middle.x, middle.y, reference_frame=world.root),
+                tolerance=tolerance,
+            )
+        ),
+        key=lambda candidate: np.linalg.norm(candidate.to_np()[:2] - start_coordinates),
+    )
+    return Pose2D(
+        position,
+        yaw=math.atan2(float(middle.y - position.y), float(middle.x - position.x)),
+    )
 
 
 def find_objects_in_room(

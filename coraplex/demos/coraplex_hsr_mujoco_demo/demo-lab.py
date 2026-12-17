@@ -343,7 +343,7 @@ class LabMilkTransportDemonstration(RobotDemonstration):
         robot = context.require_extension(extension_type=RobotAccess).robot
 
         [milk] = context.world.get_semantic_annotations_by_type(Milk)
-        [trash_can] = context.world.get_semantic_annotations_by_type(TrashCan)
+        [trash_can, *_] = context.world.get_semantic_annotations_by_type(TrashCan)
         [arm] = robot.all_arms
         taking_pose = self._standing_pose_facing(
             target=milk.root.global_pose, approach_from=robot.root.global_pose

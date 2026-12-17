@@ -41,7 +41,7 @@ def check_milk_is_let_go_of_over_the_trash_can(milk_start: Pose2D) -> None:
     world = demonstration.run()
 
     [milk] = world.get_semantic_annotations_by_type(Milk)
-    [trash_can] = world.get_semantic_annotations_by_type(TrashCan)
+    [trash_can, *_] = world.get_semantic_annotations_by_type(TrashCan)
     trash_can_box = trash_can.root.collision.as_bounding_box_collection_in_frame(
         world.root
     ).bounding_box()

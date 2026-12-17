@@ -1517,7 +1517,7 @@ class ShelvingDemonstration(RobotDemonstration):
 
         :param world: The scene, which holds no robot yet.
         """
-        [trash_can] = world.get_semantic_annotations_by_type(TrashCan)
+        [trash_can, *_] = world.get_semantic_annotations_by_type(TrashCan)
         with world.modify_world():
             world.remove_connection(trash_can.root.parent_connection)
             world.add_connection(
@@ -1982,7 +1982,7 @@ class ShelvingDemonstration(RobotDemonstration):
         [grasp] = GraspsByCloseness(
             graspable=chips, standing_position=taking_pose, number_of_grasps=1
         )()
-        [trash_can] = world.get_semantic_annotations_by_type(TrashCan)
+        [trash_can, *_] = world.get_semantic_annotations_by_type(TrashCan)
         dropping_pose = self.compute_reaching_pose(
             target_pose=world.transform(
                 Pose.from_xyz_rpy(
