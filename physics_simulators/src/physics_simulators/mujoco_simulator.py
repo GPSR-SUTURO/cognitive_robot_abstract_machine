@@ -156,6 +156,9 @@ class MujocoSimulator(BaseSimulator):
         self._mj_spec.option.integrator = self.config.get(
             "integrator", mujoco.mjtIntegrator.mjINT_RK4
         )
+        self._mj_spec.option.jacobian = self.config.get(
+            "jacobian", self._mj_spec.option.jacobian
+        )
         self._mj_spec.option.noslip_iterations = int(
             self.config.get("noslip_iterations", 0)
         )

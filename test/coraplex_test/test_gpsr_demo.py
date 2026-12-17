@@ -13,6 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import ModuleType
 
+import mujoco
 import numpy
 import pytest
 from typing_extensions import Iterator
@@ -25,6 +26,7 @@ from coraplex.plans.executors import RealRobotPlanExecutor
 from coraplex.plans.plan_transformation import PlanRewriting
 from coraplex.robot_plans.actions.composite.exceptions import NoFreeSpotInFrontOfPerson
 from coraplex.robot_plans.actions.composite.searching import FindPersonAction
+from coraplex.robot_plans.actions.core.talking import TalkingAction
 from coraplex.robot_plans.generated_commands import (
     ActionType,
     GeneratedCommand,
@@ -33,7 +35,12 @@ from coraplex.robot_plans.generated_commands import (
     WorldReferenceResolver,
 )
 from coraplex.robot_plans.plan_transformations import DetectWithRoboKudo
+from cramph.composites import Sequence
 from cramph.context import StatechartContext
+from cramspeech.inference.plan import InstructionPlans
+from cramspeech.inference.plan_model import PlanModel
+from cramspeech.speech_recognizer import SpeechRecognizer
+from cramspeech.transcription import Transcript
 from krrood.adapters.json_serializer import from_json, to_json
 from robokudo.analysis_engine_process import (
     AnalysisEngineModule,
@@ -203,6 +210,156 @@ def test_demonstration_needs_the_spoken_instruction(gpsr_demo: ModuleType) -> No
     """
     with pytest.raises(TypeError):
         gpsr_demo.GeneratedCommandDemonstration(json_plan='{"plans": []}')
+
+
+# %% Receiving the instruction
+
+
+@pytest.fixture
+def instruction_point_demonstration(gpsr_demo: ModuleType) -> RobotDemonstration:
+    """
+    The demonstration that hears its instruction at the instruction point, whose plan
+    model is never asked.
+    """
+    return gpsr_demo.InstructionPointDemonstration(
+        plan_model=PlanModel(model_path=Path("no_model.gguf")), headless=True
+    )
+
+
+def test_the_robot_asks_for_the_instruction_once_it_is_at_the_instruction_point(
+    instruction_point_demonstration: RobotDemonstration, demonstration_world: World
+) -> None:
+    """
+    The robot drives to the person first and then asks what it can help them with.
+    """
+    [robot] = demonstration_world.get_semantic_annotations_by_type(HSRB)
+    context = StatechartContext.with_extensions(
+        world=demonstration_world, extensions=[RobotAccess(robot=robot)]
+    )
+
+    statechart = instruction_point_demonstration.build_instruction_request(context)
+
+    [request] = statechart.top_level_nodes
+    assert isinstance(request, Sequence)
+    driving, asking = request.nodes
+    assert isinstance(driving, FindPersonAction)
+    assert isinstance(asking, TalkingAction)
+    assert asking.speaking_text == instruction_point_demonstration.instruction_question
+
+
+def test_the_robot_listens_only_after_it_has_finished_asking(
+    gpsr_demo: ModuleType,
+    instruction_point_demonstration: RobotDemonstration,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The microphone is opened once the question is spoken, so the robot does not take its
+    own question for the instruction.
+    """
+    events = []
+    heard = Transcript(text="bring me the milk")
+
+    def hear(recognizer: SpeechRecognizer, *, timeout: float) -> Transcript:
+        events.append(timeout)
+        return heard
+
+    monkeypatch.setattr(gpsr_demo.time, "sleep", events.append)
+    monkeypatch.setattr(gpsr_demo.SpeechRecognizer, "hear_next_utterance", hear)
+
+    instruction = instruction_point_demonstration.receive_instruction()
+
+    assert instruction == heard.text
+    assert events == [
+        instruction_point_demonstration.question_duration,
+        instruction_point_demonstration.listening_timeout,
+    ]
+
+
+# %% Debugging without the drive and the microphone
+
+
+@pytest.fixture
+def debug_demonstration(
+    gpsr_demo: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> RobotDemonstration:
+    """
+    The demonstration the main function sets up to debug a typed command, not run yet.
+    """
+    run_demonstrations = []
+    monkeypatch.setattr(
+        gpsr_demo.InstructionPointDemonstration,
+        "run",
+        lambda demonstration: run_demonstrations.append(demonstration),
+    )
+    gpsr_demo.main(
+        headless=True,
+        perceives=False,
+        debug=True,
+        debug_command="bring me the milk",
+    )
+    [demonstration] = run_demonstrations
+    return demonstration
+
+
+def test_debugging_receives_the_typed_command(
+    debug_demonstration: RobotDemonstration,
+) -> None:
+    """
+    The instruction is the command given to the main function, not a spoken one.
+    """
+    assert debug_demonstration.receive_instruction() == "bring me the milk"
+
+
+def test_debugging_starts_the_robot_at_the_instruction_point(
+    gpsr_demo: ModuleType, debug_demonstration: RobotDemonstration
+) -> None:
+    """
+    The robot starts at the nearest place in front of the person, facing them.
+    """
+    world = debug_demonstration.build_simulated_world()
+
+    [robot] = world.get_semantic_annotations_by_type(HSRB)
+    person = world.get_semantic_annotation_by_name(gpsr_demo.SceneName.PERSON)
+    person_T_robot = world.transform(robot.root.global_pose, person.root)
+    expected = HomogeneousTransformationMatrix.from_xyz_rpy(
+        x=FindPersonAction.minimum_viewing_distance, yaw=numpy.pi
+    ).to_np()
+    actual = person_T_robot.to_np()
+    assert actual[:2, 3] == pytest.approx(expected[:2, 3], abs=1e-6)
+    assert actual[:3, :3] == pytest.approx(expected[:3, :3], abs=1e-6)
+
+
+@pytest.mark.parametrize("starts_at_instruction_point", [True, False])
+def test_the_robot_requests_its_instruction_unless_it_starts_at_the_instruction_point(
+    instruction_point_demonstration: RobotDemonstration,
+    monkeypatch: pytest.MonkeyPatch,
+    starts_at_instruction_point: bool,
+) -> None:
+    """
+    Only a robot that does not start at the instruction point drives there and asks
+    before it carries out the command.
+    """
+    demonstration = instruction_point_demonstration
+    demonstration.starts_at_instruction_point = starts_at_instruction_point
+    demonstration.written_instruction = "bring me the milk"
+    executed = []
+    monkeypatch.setattr(
+        demonstration,
+        "execute_statechart",
+        lambda world, build_statechart: executed.append(build_statechart),
+    )
+    monkeypatch.setattr(
+        PlanModel,
+        "write_plans",
+        lambda model, *, instruction: InstructionPlans(plans=[]),
+    )
+
+    demonstration.perform_plan(World())
+
+    assert (demonstration.build_instruction_request in executed) is (
+        not starts_at_instruction_point
+    )
+    assert demonstration.instruction == demonstration.written_instruction
 
 
 # %% The scene of the demonstration
@@ -483,6 +640,19 @@ def test_objects_stay_where_they_are_in_the_simulation(
         assert (float(pose.x), float(pose.y), float(pose.z)) == pytest.approx(
             position_before, abs=0.03
         )
+
+
+def test_the_simulation_uses_the_fast_implicit_integrator_and_a_sparse_jacobian(
+    demonstration: RobotDemonstration, falling_box_world: World
+) -> None:
+    """
+    The demonstration steps its physics with the solver options that are fast for a
+    scene of many joints and contacts.
+    """
+    simulation = demonstration.build_simulation(falling_box_world)
+    options = simulation.simulator._mj_model.opt
+    assert options.integrator == mujoco.mjtIntegrator.mjINT_IMPLICITFAST
+    assert options.jacobian == mujoco.mjtJacobian.mjJAC_SPARSE
 
 
 def test_robot_keeps_clear_of_objects_it_does_not_grip(

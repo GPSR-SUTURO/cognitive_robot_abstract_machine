@@ -6,6 +6,7 @@ from __future__ import annotations
 
 # %% Imports
 import inspect
+import re
 from dataclasses import dataclass
 
 from krrood.utils import recursive_subclasses
@@ -108,6 +109,57 @@ class SemanticAnnotationClassFinder:
             if self.comparable_name(room_class.__name__) in comparable_name
             and not inspect.isabstract(room_class)
         }
+
+    def find_furniture_beside_room(self, name: str) -> type[SemanticAnnotation] | None:
+        """
+        :param name: The name of a place that contains the name of a room, such as
+            ``"living room cupboard"``.
+        :return: The class named by the rest of the name, such as :class:`Cupboard`;
+            ``None`` if the name contains no single room or the rest names no class.
+        """
+        rooms = self.rooms_mentioned(name)
+        if len(rooms) != 1:
+            return None
+        [room_class] = rooms
+        furniture_name = self.comparable_name(name).replace(
+            self.comparable_name(room_class.__name__), ""
+        )
+        return next(iter(self.classes_named(furniture_name)), None)
+
+    def find_room_of_place(
+        self, *, place_name: str, sentence: str
+    ) -> type[Room] | None:
+        """
+        :param place_name: The name of a place in a room, such as ``"cupboard"``.
+        :param sentence: What was said about the place, such as ``"Put it on the
+            cupboard in the living room"``.
+        :return: The class of the room the sentence names right before the place or,
+            after ``in``, right after it; ``None`` if it names none or several.
+        """
+        separator = f"[{re.escape(self.word_separators)}]+"
+        place_words = separator.join(
+            re.escape(word) for word in re.split(separator, place_name)
+        )
+        rooms: set[type[Room]] = set()
+        for mention in re.finditer(rf"\b{place_words}\b", sentence, re.IGNORECASE):
+            words_before = self.comparable_name(sentence[: mention.start()])
+            words_after = re.match(
+                r"\s+in\s+(?:the\s+)?(.*)",
+                sentence[mention.end() :],
+                re.IGNORECASE | re.DOTALL,
+            )
+            rooms.update(
+                room_class
+                for room_class in self.rooms_mentioned(sentence)
+                if words_before.endswith(self.comparable_name(room_class.__name__))
+                or (
+                    words_after is not None
+                    and self.comparable_name(words_after[1]).startswith(
+                        self.comparable_name(room_class.__name__)
+                    )
+                )
+            )
+        return next(iter(rooms)) if len(rooms) == 1 else None
 
     def select_single_match(
         self, name: str, matches: set[type[SemanticAnnotation]]

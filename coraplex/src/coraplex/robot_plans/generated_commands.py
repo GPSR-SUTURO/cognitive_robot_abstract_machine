@@ -7,6 +7,8 @@ from __future__ import annotations
 
 # %% Imports
 
+import logging
+
 import numpy
 from dataclasses import dataclass
 from enum import StrEnum
@@ -149,6 +151,29 @@ class PersonDetection(ContextExtension):
 # %% Resolving what a step names
 
 
+@dataclass(kw_only=True)
+class NamedPlace:
+    """
+    The place in a world that a step of a generated plan names.
+    """
+
+    location_type: type[SemanticAnnotation]
+    """
+    The kind of place.
+    """
+
+    location: SemanticAnnotation
+    """
+    The place, of :attr:`location_type`.
+    """
+
+    room: Room | None = None
+    """
+    The room the step is bound to, which :attr:`location` is or stands in; ``None`` if
+    it may be performed in any room.
+    """
+
+
 @dataclass
 class WorldReferenceResolver:
     """
@@ -172,6 +197,52 @@ class WorldReferenceResolver:
         if not locations:
             raise LocationNotInWorld(location_type=location_type)
         return locations[0]
+
+    def resolve_place(
+        self, name: str, *, instruction: str, room_gone_to: Room | None
+    ) -> NamedPlace:
+        """
+        :param name: The place as the step names it, such as ``"cupboard"`` or ``"living
+            room cupboard"``.
+        :param instruction: The command as the operator spoke it, which may name the room
+            the step leaves out.
+        :param room_gone_to: The room the place is in if neither names one.
+        :return: The first place of that kind in its room, or the room itself if it holds
+            none; the first one in :attr:`world` if no room is known.
+        :raises LocationNotInWorld: If :attr:`world` holds no such room, or no place of
+            that kind and no room is known.
+        """
+        finder = SemanticAnnotationClassFinder()
+        location_type = finder.find_place(name)
+        if issubclass(location_type, Room):
+            room = self.resolve_location(location_type)
+            location_type = finder.find_furniture_beside_room(name)
+            if location_type is None:
+                return NamedPlace(location_type=type(room), location=room, room=room)
+        else:
+            room_type = finder.find_room_of_place(place_name=name, sentence=instruction)
+            room = (
+                room_gone_to if room_type is None else self.resolve_location(room_type)
+            )
+        if room is None or issubclass(location_type, IsGraspable):
+            return NamedPlace(
+                location_type=location_type,
+                location=self.resolve_location(location_type),
+            )
+        places_in_room = find_objects_in_room(
+            object_type=location_type, room_type=type(room), world=self.world
+        )
+        if places_in_room:
+            return NamedPlace(
+                location_type=location_type, location=places_in_room[0], room=room
+            )
+        logging.getLogger(__name__).warning(
+            "The %s holds no %s, so the step for %r is performed elsewhere in it",
+            type(room).__name__,
+            location_type.__name__,
+            name,
+        )
+        return NamedPlace(location_type=type(room), location=room, room=room)
 
     def resolve_object(
         self,
@@ -293,6 +364,7 @@ class FreeSpaceFinder:
         location: SemanticAnnotation,
         placed_object: HasRootBody,
         robot_root: Body,
+        room: Room | None = None,
     ) -> Pose:
         """
         :param location_type: The kind of place the step names.
@@ -300,6 +372,7 @@ class FreeSpaceFinder:
         :param placed_object: The object to put down.
         :param robot_root: The root body of the robot, whose side of a surface the object
             is put down on.
+        :param room: The room the object has to be put down in, or ``None`` for any.
         :return: Where to put the object down: on the table or counter top in a room
             nearest to the robot that has space, on the first free surface of the named
             kind, either as :meth:`pose_on_first_free_surface` prefers them, or else on
@@ -316,7 +389,13 @@ class FreeSpaceFinder:
         if not isinstance(location, HasSupportingSurface):
             return self.standing_pose(location)
         free_pose = self.pose_on_first_free_surface(
-            surfaces=self.world.get_semantic_annotations_by_type(location_type),
+            surfaces=(
+                self.world.get_semantic_annotations_by_type(location_type)
+                if room is None
+                else find_objects_in_room(
+                    object_type=location_type, room_type=type(room), world=self.world
+                )
+            ),
             placed_object=placed_object,
             robot_position=robot_root.global_pose.position,
         )
@@ -600,11 +679,13 @@ class ActionMapper:
         named_object: HasRootBody | None,
         location_type: type[SemanticAnnotation] | None,
         location: SemanticAnnotation | None,
+        room: Room | None = None,
     ) -> ManipulationAtStandingPoseAction:
         """
         :param named_object: The object the step puts down.
         :param location_type: The kind of place the step names.
         :param location: The place the step puts the object down at.
+        :param room: The room the object has to be put down in, or ``None`` for any.
         :return: Dropping ``named_object`` into ``location`` if it is a trash can, else
             setting it down on the shelf layers of the first cabinet of the named kind
             holding any, or on the named shelf layers a cabinet holds, else putting it
@@ -621,9 +702,13 @@ class ActionMapper:
         )
         if isinstance(location, TrashCan):
             return planner.drop_into_trash_can(held_object, location)
-        fronts = LayerFront.find_in_cabinets(
-            world=self.context.world, location_type=location_type
-        )
+        fronts = [
+            front
+            for front in LayerFront.find_in_cabinets(
+                world=self.context.world, location_type=location_type
+            )
+            if room is None or find_the_room_of_an_object(front.cabinet) is room
+        ]
         if fronts:
             first_cabinet = fronts[0].cabinet
             return planner.place_on_shelf_layers(
@@ -638,6 +723,7 @@ class ActionMapper:
             location=location,
             placed_object=held_object,
             robot_root=robot.root,
+            room=room,
         )
         return planner.place(held_object, target_location)
 
@@ -733,6 +819,11 @@ class PlannedAction:
     The person the step looks for.
     """
 
+    bound_room: Room | None = None
+    """
+    The room the step has to be performed in; ``None`` if it may be performed in any.
+    """
+
     @property
     def room_type(self) -> type[Room] | None:
         """
@@ -756,14 +847,17 @@ class PlannedAction:
         context: StatechartContext,
         *,
         room_gone_to: Room | None = None,
+        instruction: str = "",
     ) -> Self:
         """
         :param data: One action of a generated plan.
         :param context: The context of the plan the action runs in, whose robot performs
             it in its world.
         :param room_gone_to: The room the plan sent the robot to before this action, in
-            which a person is searched for if the action names no place, and an object
-            if it names no room.
+            which a person is searched for if the action names no place, an object if it
+            names no room, and an object is put down if no room is named for that.
+        :param instruction: The command as the operator spoke it, which may name the
+            room of a place the action leaves out.
         :return: The action it describes.
         :raises MissingActionArgument: If the action lacks an argument its kind needs.
         :raises UnmappedActionType: If the robot cannot perform this kind of action.
@@ -774,26 +868,32 @@ class PlannedAction:
         action_type = ActionType(action_name)
         resolver = WorldReferenceResolver(context.world)
         location_name = data.get(PayloadKey.LOCATION)
-        location_type = (
+        place = (
             None
             if location_name is None
-            else SemanticAnnotationClassFinder().find_place(location_name)
+            else resolver.resolve_place(
+                location_name,
+                instruction=instruction,
+                room_gone_to=room_gone_to if action_type == ActionType.PLACE else None,
+            )
         )
-        location = (
-            None if location_type is None else resolver.resolve_location(location_type)
-        )
+        location = None if place is None else place.location
+        bound_room = None if place is None else place.room
         object_name = data.get(PayloadKey.OBJECT)
         named_object = (
             None
             if object_name is None
-            else resolver.resolve_object(object_name, action_type, location)
+            else resolver.resolve_object(
+                object_name, action_type, bound_room or location
+            )
         )
         person_description = data.get(PayloadKey.PERSON)
         person = (
             None
             if person_description is None
             else resolver.resolve_person(
-                person_description, room_gone_to if location is None else location
+                person_description,
+                room_gone_to if location is None else bound_room or location,
             )
         )
         text = data.get(PayloadKey.TEXT)
@@ -809,14 +909,15 @@ class PlannedAction:
             case ActionType.PLACE:
                 action = mapper.create_placing(
                     named_object=named_object,
-                    location_type=location_type,
+                    location_type=None if place is None else place.location_type,
                     location=location,
+                    room=bound_room,
                 )
             case ActionType.FIND:
                 action = mapper.create_finding(
                     named_object,
                     person,
-                    room=location if isinstance(location, Room) else room_gone_to,
+                    room=bound_room or room_gone_to,
                 )
             case _:
                 raise UnmappedActionType(action=action_name)
@@ -827,6 +928,7 @@ class PlannedAction:
             location=location,
             object_annotation=named_object,
             person=person,
+            bound_room=bound_room,
         )
 
 
@@ -843,26 +945,35 @@ class GeneratedPlan:
 
     @classmethod
     def from_json(
-        cls, *, data: list[dict[str, str]], context: StatechartContext
+        cls,
+        *,
+        data: list[dict[str, str]],
+        context: StatechartContext,
+        instruction: str = "",
     ) -> Self:
         """
-        A person or an object is searched for in the room the plan last sent the robot
-        to, unless the step names a place for the person or a room for the object, or the
-        plan has since gone to a place or object.
+        Unless the plan has since gone to a place or object, a step that names no room is
+        performed in the room the plan last sent the robot to: searching for an object
+        or, if no place is named either, for a person, and putting an object down.
 
         :param data: The actions of one generated plan.
         :param context: The context the plan runs in.
+        :param instruction: The command as the operator spoke it, see
+            :meth:`PlannedAction.from_json`.
         :return: The plan they describe.
         """
         actions: list[PlannedAction] = []
         room_gone_to: Room | None = None
         for action_data in data:
             action = PlannedAction.from_json(
-                action_data, context, room_gone_to=room_gone_to
+                action_data,
+                context,
+                room_gone_to=room_gone_to,
+                instruction=instruction,
             )
             actions.append(action)
-            if isinstance(action.location, Room) and action.object_annotation is None:
-                room_gone_to = action.location
+            if action.bound_room is not None and action.object_annotation is None:
+                room_gone_to = action.bound_room
             elif action.location is not None or action.object_annotation is not None:
                 room_gone_to = None
         return cls(actions=actions)
@@ -929,7 +1040,9 @@ class GeneratedCommand:
         return cls(
             instruction=instruction,
             plans=[
-                GeneratedPlan.from_json(data=plan, context=context)
+                GeneratedPlan.from_json(
+                    data=plan, context=context, instruction=instruction
+                )
                 for plan in data[PayloadKey.PLANS]
             ],
         )

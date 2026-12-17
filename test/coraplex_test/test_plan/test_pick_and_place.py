@@ -13,7 +13,12 @@ import numpy as np
 import pytest
 
 from coraplex.plans.context_extensions import RobotAccess
-from coraplex.robot_plans.generated_commands import ActionMapper
+from coraplex.robot_plans.generated_commands import (
+    ActionMapper,
+    ActionType,
+    GeneratedCommand,
+    PayloadKey,
+)
 from coraplex.robot_plans.pick_and_place import (
     Extent,
     Footprint,
@@ -25,9 +30,13 @@ from cramph.context import StatechartContext
 from krrood.entity_query_language.query.match import Match
 from krrood_spatial_math.spatial_types import HomogeneousTransformationMatrix
 from semantic_digital_twin.predefined_maps.kitchen_environment import KitchenEnvironment
+from semantic_digital_twin.reasoning.predicates import OverFloorPlan
+from semantic_digital_twin.reasoning.queries import find_the_room_of_an_object
 from semantic_digital_twin.robots.hsrb import HSRB
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
+    Bathroom,
     Cupboard,
+    LivingRoom,
     Milk,
     ShelfLayer,
     TrashCan,
@@ -296,6 +305,29 @@ def test_place_pose_on_a_shelf_layer_points_the_hand_into_the_cabinet(
     assert np.cos(hand_yaw - inward_yaw) == pytest.approx(1.0)
 
 
+def test_object_held_by_contact_alone_is_turned_like_an_attached_one(
+    context: StatechartContext, milk: Milk, cupboard_fronts: list[LayerFront]
+) -> None:
+    """
+    In a physical simulation the fingers hold the object by friction, without it hanging
+    off the tool frame.
+    """
+    robot = context.require_extension(extension_type=RobotAccess).robot
+    arm = robot.all_arms[0]
+    poses = PlacePosesOnShelfLayers(
+        fronts=cupboard_fronts[:1], held_object=milk, arm=arm
+    )
+    assert arm.end_effector.held_body is None
+
+    place_pose_held_by_contact = next(iter(poses))
+    hold(held_object=milk, robot=robot)
+    place_pose_attached = next(iter(poses))
+
+    assert float(place_pose_held_by_contact.yaw) == pytest.approx(
+        float(place_pose_attached.yaw)
+    )
+
+
 # %% Mapping a placing to the kind of place it names
 
 
@@ -356,3 +388,86 @@ def test_dropping_into_a_trash_can_lets_go_above_its_rim(
             trash_can_box.max_z - held_box.min_z + ManipulationPlanner.drop_clearance,
         ]
     )
+
+
+# %% Placing in the room an instruction names
+
+
+def place_step(location: str) -> dict[str, str]:
+    """
+    :param location: The place the step names.
+    :return: A step that puts the milk down there.
+    """
+    return {
+        PayloadKey.ACTION: ActionType.PLACE,
+        PayloadKey.OBJECT: "milk",
+        PayloadKey.LOCATION: location,
+    }
+
+
+def navigate_step(location: str) -> dict[str, str]:
+    """
+    :param location: The place the step names.
+    :return: A step that drives there.
+    """
+    return {PayloadKey.ACTION: ActionType.NAVIGATE, PayloadKey.LOCATION: location}
+
+
+@pytest.mark.parametrize(
+    "steps, instruction",
+    [
+        (
+            [navigate_step("cupboard"), place_step("cupboard")],
+            "place the milk on the cupboard in the living room",
+        ),
+        (
+            [navigate_step("living room"), place_step("cupboard")],
+            "go to the living room and place the milk on the cupboard",
+        ),
+        (
+            [navigate_step("living room"), place_step("living room cupboard")],
+            "place the milk on the living room cupboard",
+        ),
+    ],
+)
+def test_placing_stays_in_the_named_room_that_lacks_the_furniture(
+    context: StatechartContext, steps: list[dict[str, str]], instruction: str
+) -> None:
+    """
+    The living room has no cupboard, so the milk is put down on another surface there,
+    not on a cupboard of another room.
+    """
+    [living_room] = context.world.get_semantic_annotations_by_type(LivingRoom)
+
+    command = GeneratedCommand.from_json(
+        {PayloadKey.PLANS: [steps]}, instruction, context
+    )
+
+    driving, placing = command.plans[0].actions
+    assert driving.location is living_room
+    assert placing.location is living_room
+    assert OverFloorPlan(
+        pose=placing.action.manipulated_location, floor=living_room.floor.root
+    )()
+
+
+def test_placing_on_furniture_of_the_named_room_takes_the_one_there(
+    context: StatechartContext, cupboard_fronts: list[LayerFront]
+) -> None:
+    """
+    Of the cupboards of the kitchen environment, the one in the named room is taken.
+    """
+    cupboard = cupboard_fronts[0].cabinet
+    room = find_the_room_of_an_object(cupboard)
+
+    command = GeneratedCommand.from_json(
+        {PayloadKey.PLANS: [[navigate_step("cupboard"), place_step("cupboard")]]},
+        "place the milk on the cupboard in the bathroom",
+        context,
+    )
+
+    driving, placing = command.plans[0].actions
+    assert isinstance(room, Bathroom)
+    assert driving.location is cupboard
+    assert placing.location is cupboard
+    assert isinstance(placing.action.manipulation, Match)

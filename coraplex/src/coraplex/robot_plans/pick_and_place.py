@@ -386,7 +386,12 @@ class PlacePosesOnShelfLayers(Iterable[Pose]):
             the cabinet.
         """
         inward_x, inward_y = front.inward_direction
-        approach_x, approach_y = self.arm.end_effector.held_body_T_grasp.to_np()[:2, 0]
+        end_effector = self.arm.end_effector
+        held_body_T_grasp = end_effector.body_T_grasp(
+            body=self.held_object.root,
+            tool_P_grasp=end_effector.tool_P_grasp_when_closed,
+        )
+        approach_x, approach_y = held_body_T_grasp.to_np()[:2, 0]
         return float(
             np.arctan2(inward_y, inward_x) - np.arctan2(approach_y, approach_x)
         )

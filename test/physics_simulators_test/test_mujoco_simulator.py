@@ -561,6 +561,19 @@ class TestMujocoSimulator:
 
         numpy.testing.assert_array_equal(simulator._mj_data.xpos, body_positions)
 
+    def test_the_configured_constraint_jacobian_is_compiled_into_the_model(
+        self,
+    ) -> None:
+        """
+        The physics represents its constraint Jacobian the way the configuration asks.
+        """
+        simulator = MujocoSimulator(
+            _headless=True,
+            file_path=self.file_path,
+            config={"jacobian": mujoco.mjtJacobian.mjJAC_SPARSE},
+        )
+        assert simulator._mj_model.opt.jacobian == mujoco.mjtJacobian.mjJAC_SPARSE
+
 
 class TestMujocoSimulatorComplex:
     file_path = os.path.join(resources_path, "mjx_single_cube_no_mesh.xml")

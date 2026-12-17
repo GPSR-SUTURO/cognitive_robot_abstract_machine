@@ -11,6 +11,7 @@ import logging
 import re
 import sys
 import threading
+import time
 import weakref
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -46,7 +47,9 @@ from coraplex.plans.executors import (
 )
 from coraplex.plans.plan_transformation import PlanRewriting
 from coraplex.pumas_navigation import PumasPlanExecutor
+from coraplex.robot_plans.actions.composite.exceptions import NoFreeSpotInFrontOfPerson
 from coraplex.robot_plans.actions.core.navigation import FaceAtAction
+from coraplex.robot_plans.actions.core.talking import TalkingAction
 from coraplex.robot_plans.plan_transformations import DetectWithRoboKudo
 from coraplex.robot_plans.transformation_by_room import RoomVisitPlanner
 from cramph.composites import Sequence
@@ -429,6 +432,12 @@ class GeneratedCommandDemonstration(RobotDemonstration):
     """Passes spent removing the slip soft contacts leave, so a held carton
     stays where the fingers hold it."""
 
+    integrator: mujoco.mjtIntegrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
+    """How MuJoCo integrates the physics of a physically simulated run."""
+
+    constraint_jacobian: mujoco.mjtJacobian = mujoco.mjtJacobian.mjJAC_SPARSE
+    """How MuJoCo stores the Jacobian of the contacts and other constraints."""
+
     analysis_engine: AnalysisEngineProcess | None = None
     """The RoboKudo pipeline the plan asks to detect people and the objects it searches
     for, or ``None`` to find both without perception, from the world model. A physically
@@ -498,14 +507,17 @@ class GeneratedCommandDemonstration(RobotDemonstration):
 
     def build_simulation(self, world: World) -> MujocoSim:
         """Differs from :meth:`RobotDemonstration.build_simulation` in contacts
-        that let the gripper hold a carton, and in copying the physics into the
-        world once per tick, see :class:`OncePerCallSyncedMujocoSim`."""
+        that let the gripper hold a carton, in the :attr:`integrator` and
+        :attr:`constraint_jacobian`, and in copying the physics into the world
+        once per tick, see :class:`OncePerCallSyncedMujocoSim`."""
         return OncePerCallSyncedMujocoSim(
             world=world,
             headless=self.headless,
             cone=self.friction_cone,
             impratio=self.impedance_ratio,
             noslip_iterations=self.no_slip_iterations,
+            integrator=self.integrator,
+            jacobian=self.constraint_jacobian,
         )
 
     def is_scene_populated(self, world: World) -> bool:
@@ -719,6 +731,7 @@ class GeneratedCommandDemonstration(RobotDemonstration):
             GeneratedPlan.from_json(
                 data=[step for step, looks in zip(steps, is_looking) if not looks],
                 context=context,
+                instruction=self.instruction,
             ).actions
         )
         actions: list[PlannedAction] = []
@@ -973,7 +986,7 @@ class GeneratedCommandDemonstration(RobotDemonstration):
 class InstructionPointDemonstration(GeneratedCommandDemonstration):
     """
     The robot first drives to the instruction point in front of the instruction giver,
-    receives its instruction there and only then carries it out.
+    asks for its instruction, receives it there and only then carries it out.
     """
 
     json_plan: str = field(init=False, default="")
@@ -993,10 +1006,53 @@ class InstructionPointDemonstration(GeneratedCommandDemonstration):
     listening_timeout: float = 30.0
     """How long to wait for the instruction to be spoken, in seconds."""
 
+    instruction_question: str = "What can I help you with?"
+    """What the robot says at the instruction point to ask for its instruction."""
+
+    question_duration: float = 2.5
+    """How long the robot takes to say :attr:`instruction_question`, in seconds,
+    which it lets pass before it listens, so that it does not hear itself."""
+
+    starts_at_instruction_point: bool = False
+    """Whether the robot starts at the instruction point and receives its instruction
+    without driving there and asking for it. A simulated robot is put there; the real
+    one has to stand there already."""
+
+    def build_simulated_world(self) -> World:
+        """
+        Differs from :meth:`GeneratedCommandDemonstration.build_simulated_world` in
+        putting the robot at the instruction point if
+        :attr:`starts_at_instruction_point`.
+        """
+        world = super().build_simulated_world()
+        if self.starts_at_instruction_point:
+            self.place_robot_at_instruction_point(world=world)
+        return world
+
+    def place_robot_at_instruction_point(self, *, world: World) -> None:
+        """
+        Put the robot where it would otherwise drive to receive its instruction.
+
+        :param world: The world holding the robot and the instruction giver.
+        :raises NoFreeSpotInFrontOfPerson: If the robot fits nowhere in front of the
+            instruction giver.
+        """
+        finding = self.return_to_instruction_giver(world=world).action
+        context = StatechartContext.with_extensions(
+            world=world, extensions=self.build_context_extensions(world)
+        )
+        Statechart(context=context).add_node(node=finding)
+        free_viewing_poses = finding.free_viewing_poses()
+        if not free_viewing_poses:
+            raise NoFreeSpotInFrontOfPerson(finding=finding)
+        finding.robot.set_root_pose(free_viewing_poses[0].pose)
+
     def perform_plan(self, world: World) -> None:
-        """Differs from :meth:`RobotDemonstration.perform_plan` in first driving
-        to the instruction point and receiving the instruction there."""
-        self.execute_statechart(world, self.build_drive_to_instruction_point)
+        """Differs from :meth:`RobotDemonstration.perform_plan` in first
+        receiving the instruction, for which the robot drives to the instruction
+        point and asks unless :attr:`starts_at_instruction_point`."""
+        if not self.starts_at_instruction_point:
+            self.execute_statechart(world, self.build_instruction_request)
         self.instruction = self.receive_instruction()
         self.json_plan = json.dumps(
             self.plan_model.write_plans(instruction=self.instruction).to_json()
@@ -1007,16 +1063,21 @@ class InstructionPointDemonstration(GeneratedCommandDemonstration):
         super().perform_plan(world)
 
     @called_positionally
-    def build_drive_to_instruction_point(
-        self, context: StatechartContext
-    ) -> Statechart:
+    def build_instruction_request(self, context: StatechartContext) -> Statechart:
         """
         :param context: The context the drive runs in.
-        :return: Driving to the instruction point.
+        :return: Driving to the instruction point and asking for the instruction there.
         """
         statechart = Statechart(context=context)
         drive = self.return_to_instruction_giver(world=context.world)
-        statechart.add_node(node=Sequence(nodes=[drive.action]))
+        statechart.add_node(
+            node=Sequence(
+                nodes=[
+                    drive.action,
+                    TalkingAction(speaking_text=self.instruction_question),
+                ]
+            )
+        )
         return statechart
 
     def receive_instruction(self) -> str:
@@ -1028,6 +1089,7 @@ class InstructionPointDemonstration(GeneratedCommandDemonstration):
         recognizer = SpeechRecognizer(
             microphone=Microphone(), transcriber=WhisperTranscriber()
         )
+        time.sleep(self.question_duration)
         logging.getLogger(__name__).info("Speak now")
         return recognizer.hear_next_utterance(timeout=self.listening_timeout).text
 
@@ -1041,6 +1103,8 @@ def main(
         "/home/hanna/SUTURO_Master/nlp_llm/plan-q4.gguf"
     ),  # /home/hanna/SUTURO_Master/nlp_llm/ # /home/suturo/Downloads
     listening_timeout: float = 30.0,
+    debug: bool = True,
+    debug_command: str | None = "Bring the cereal from the living room to the cupboard in the bathroom.",
 ) -> World:
     """Run the demonstration, in which the robot receives its instruction at the
     instruction point.
@@ -1056,12 +1120,17 @@ def main(
         command.
     :param listening_timeout: How long to wait for the command to be spoken, in
         seconds.
+    :param debug: Whether the robot starts at the instruction point and carries out
+        ``debug_command`` right away. The real HSR has to stand there already.
+    :param debug_command: The command the robot carries out if ``debug``, instead of
+        ``instruction``, or ``None`` to hear it through the microphone.
     :return: The world the command was carried out in.
     """
     return InstructionPointDemonstration(
         headless=headless,
         plan_model=PlanModel(model_path=plan_model_path),
-        written_instruction=instruction,
+        written_instruction=debug_command if debug else instruction,
+        starts_at_instruction_point=debug,
         listening_timeout=listening_timeout,
         executor_type=(
             PumasPlanExecutor

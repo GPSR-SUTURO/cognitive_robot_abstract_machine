@@ -18,6 +18,7 @@ from semantic_digital_twin.semantic_annotations.class_finder import (
     SemanticAnnotationClassFinder,
 )
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
+    Cupboard,
     DrinkingContainer,
     KitchenIsland,
     LivingRoom,
@@ -269,3 +270,59 @@ def test_unknown_place_raises(finder: SemanticAnnotationClassFinder) -> None:
     """
     with pytest.raises(UnknownSemanticAnnotationName):
         finder.find_place("no such place")
+
+
+# %% Rooms a place is named with
+
+
+def test_furniture_named_with_its_room_is_found_beside_the_room(
+    finder: SemanticAnnotationClassFinder,
+) -> None:
+    """
+    The words a place's name has besides its room name the furniture in it.
+    """
+    assert finder.find_furniture_beside_room("living room cupboard") is Cupboard
+
+
+def test_a_room_alone_names_no_furniture(finder: SemanticAnnotationClassFinder) -> None:
+    """
+    The name of a room alone names no furniture in it.
+    """
+    assert finder.find_furniture_beside_room("living room") is None
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Place it on the cupboard in the living room.",
+        "place it on the Living Room cupboard",
+        "Go to the kitchen, take the milk and put it on the cupboard in the living room",
+    ],
+)
+def test_room_a_sentence_names_a_place_with_is_found(
+    finder: SemanticAnnotationClassFinder, sentence: str
+) -> None:
+    """
+    A sentence names the room of a place right before or right after the place.
+    """
+    assert (
+        finder.find_room_of_place(place_name="cupboard", sentence=sentence)
+        is LivingRoom
+    )
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Go to the living room and then to the cupboard",
+        "Bring it from the cupboard in the kitchen to the cupboard in the living room",
+    ],
+)
+def test_room_of_a_place_is_left_open_unless_the_sentence_settles_it(
+    finder: SemanticAnnotationClassFinder, sentence: str
+) -> None:
+    """
+    A room named elsewhere in the sentence, or several rooms for the same place, leave
+    the room of the place open.
+    """
+    assert finder.find_room_of_place(place_name="cupboard", sentence=sentence) is None
