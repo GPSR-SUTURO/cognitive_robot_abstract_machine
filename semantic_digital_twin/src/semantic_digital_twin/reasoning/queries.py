@@ -377,3 +377,7 @@ def closest_object_in_a_room(
             ignore_dimension=ignore_dimension,
         )
     )
+
+# world = KitchenEnvironment().create_world()
+#
+# print(world.get_semantic_annotations_by_type(LivingRoom)[0].bodies[0].global_pose)
