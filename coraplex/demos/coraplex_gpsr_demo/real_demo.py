@@ -1,30 +1,31 @@
 """
-The real HSR carries out the instructions of an operator in the kitchen lab.
+The real HSR carries out the instructions of an operator in the kitchen lab; see the
+README for how to run it.
 """
 
 from __future__ import annotations
 
 # %% import
 import logging
-from argparse import BooleanOptionalAction
 from dataclasses import dataclass, field
+from pathlib import Path
+
+from typing_extensions import Iterable
 
 from coraplex.datastructures.enums import PerceptionSource
 from coraplex.plans.executors import PlanExecutor
 from coraplex.plans.plan_transformation import (
     ConfigurationTransformation,
     PlanRewriting,
-    PlanTransformation,
 )
-from coraplex.pumas_navigation import PumasNavigateAction, PumasPlanExecutor
-from coraplex.robot_plans.actions.core.navigation import PathPlanningNavigateAction
+from coraplex.pumas_navigation import PumasPlanExecutor
 from coraplex.robot_plans.actions.core.robot_body import (
     MoveManipulatorAction,
     ParkArmsAction,
     SetGripperAction,
 )
 from coraplex.robot_plans.actions.core.misc import Perceives
-from cramph.composites import Sequence
+from coraplex.robot_plans.actions.core.speech import TalkAction
 from cramph.context import ContextExtension, StatechartContext
 from cramph.monitors import CountSeconds
 from cramph.node import StatechartNode
@@ -33,84 +34,16 @@ from cramspeech.planning_core.plan_language import GiveStep
 from cramspeech.speech_recognizer import SpeechRecognizer
 from demo import (
     GpsrDemonstration,
-    Say,
-    StepMapper,
-    create_argument_parser,
     load_plan_model,
 )
-from giskardpy.motion_statechart.ros2_nodes.topics import PublishOnStart
 from krrood.patterns.called_positionally import called_positionally
 from robokudo.analysis_engine_process import AnalysisEngineModule, AnalysisEngineProcess
-from rosidl_runtime_py.utilities import get_message
 from semantic_digital_twin.datastructures.definitions import GripperState
 from semantic_digital_twin.world import World
+from step_mapper import StepMapper
 
 
 # %% adapting plans to the HSR
-@dataclass(kw_only=True)
-class PlanPathsWithPumas(PlanTransformation[PathPlanningNavigateAction]):
-    """
-    Lets Pumas plan and drive the path of every path-planned drive.
-    """
-
-    @called_positionally
-    def is_applicable(self, plan_node: PathPlanningNavigateAction) -> bool:
-        return True
-
-    @called_positionally
-    def apply(self, plan_node: PathPlanningNavigateAction) -> None:
-        plan_node.statechart.replace(
-            node=plan_node,
-            replacement=PumasNavigateAction(
-                planar_goal_pose=plan_node.planar_goal_pose
-            ),
-        )
-
-
-@dataclass(kw_only=True)
-class SpeakWithTheVoiceOfTheHSR(PlanTransformation[Say]):
-    """
-    Lets the speech engine of the HSR say every sentence, and waits until it is spoken.
-
-    .. note:: Giskard publishes the sentence, so it needs ``tmc_voice_msgs`` as well.
-    """
-
-    speech_delay: float = 1.0
-    """
-    How long to wait before and after sending a sentence, for the speech engine to
-    connect and to start, in seconds.
-    """
-
-    seconds_per_word: float = 0.45
-    """
-    How long the speech engine takes to speak a word.
-    """
-
-    @called_positionally
-    def is_applicable(self, plan_node: Say) -> bool:
-        return True
-
-    @called_positionally
-    def apply(self, plan_node: Say) -> None:
-        voice = get_message("tmc_voice_msgs/msg/Voice")
-        word_count = len(plan_node.text.split())
-        plan_node.statechart.replace(
-            node=plan_node,
-            replacement=Sequence(
-                nodes=[
-                    CountSeconds(seconds=self.speech_delay),
-                    PublishOnStart(
-                        topic_name="/talk_request",
-                        msg=voice(language=voice.ENGLISH, sentence=plan_node.text),
-                    ),
-                    CountSeconds(
-                        seconds=self.speech_delay + self.seconds_per_word * word_count
-                    ),
-                ]
-            ),
-        )
-
-
 @dataclass(kw_only=True)
 class DetectInTheWorldModel(ConfigurationTransformation[Perceives]):
     """
@@ -126,25 +59,7 @@ class DetectInTheWorldModel(ConfigurationTransformation[Perceives]):
         plan_node.perception_source = PerceptionSource.WORLD_MODEL
 
 
-@dataclass(kw_only=True)
-class HSRPlanExecutor(PumasPlanExecutor):
-    """
-    Performs plans on the real HSR, which Pumas drives and whose speech engine speaks.
-    """
-
-    def __post_init__(self) -> None:
-        """
-        Add the adaptations to the HSR before the executor is set up.
-        """
-        self.plan_adaptations = [
-            *self.plan_adaptations,
-            PlanPathsWithPumas(),
-            SpeakWithTheVoiceOfTheHSR(),
-        ]
-        super().__post_init__()
-
-
-# %% mapping
+# %% turning plan steps into actions of the HSR
 @dataclass(kw_only=True)
 class HSRStepMapper(StepMapper):
     """
@@ -188,8 +103,8 @@ class HSRStepMapper(StepMapper):
         return [
             *self.create_drive_to_operator(step=step, context=context),
             MoveManipulatorAction(arm=self.arm, goal_pose=root_T_hand.pose),
-            Say(
-                text=f"Please take the {label}. "
+            TalkAction(
+                sentence=f"Please take the {label}. "
                 f"I let go in {self.seconds_to_take_hold} seconds."
             ),
             CountSeconds(seconds=self.seconds_to_take_hold),
@@ -201,16 +116,17 @@ class HSRStepMapper(StepMapper):
         ]
 
 
-# %% demonstration
+# %% the demonstration
 @dataclass(kw_only=True)
 class RealGpsrDemonstration(GpsrDemonstration):
     """
     The real HSR carries out the instructions of an operator.
 
-    The operator and the objects are where the scene says.
+    The operator and the objects have to be where :attr:`operator_pose` and
+    :attr:`objects` say.
     """
 
-    executor_type: type[PlanExecutor] = HSRPlanExecutor
+    executor_type: type[PlanExecutor] = PumasPlanExecutor
     """
     Performs the plans on the robot.
     """
@@ -268,32 +184,30 @@ class RealGpsrDemonstration(GpsrDemonstration):
         super().tear_down()
 
 
-# %% command line
-def main() -> None:
+# %% running it
+def main(
+    instructions: Iterable[str] | None = None,
+    plan_model_path: Path | None = None,
+    perceives: bool = True,
+) -> World:
     """
-    Run the demonstration on the real HSR as the command line asks.
+    Run the demonstration on the real HSR.
+
+    :param instructions: What the operator asks for, None to hear it from the
+        microphone.
+    :param plan_model_path: The GGUF file of the plan model, None to download it.
+    :param perceives: Whether RoboKudo finds the objects, rather than the scene.
+    :return: The world the instructions were carried out in.
     """
     logging.getLogger().setLevel(logging.INFO)
-    parser = create_argument_parser(
-        description="The real HSR carries out spoken instructions. Needs AMCL and Pumas "
-        "on the map apartment_master1_e57, and a freshly started Giskard."
-    )
-    parser.add_argument(
-        "--perceive",
-        action=BooleanOptionalAction,
-        default=True,
-        help="find the objects with RoboKudo instead of trusting the scene",
-    )
-    arguments = parser.parse_args()
     demonstration = RealGpsrDemonstration(
-        scene=arguments.scene.create_scene(),
-        plan_model=load_plan_model(model_path=arguments.model),
-        written_instructions=arguments.instruction,
-        recognizer=None if arguments.instruction else SpeechRecognizer(),
+        plan_model=load_plan_model(model_path=plan_model_path),
+        written_instructions=instructions,
+        recognizer=SpeechRecognizer() if instructions is None else None,
     )
-    if not arguments.perceive:
+    if not perceives:
         demonstration.perception = None
-    demonstration.run()
+    return demonstration.run()
 
 
 if __name__ == "__main__":

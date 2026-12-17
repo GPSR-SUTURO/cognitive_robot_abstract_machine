@@ -50,21 +50,18 @@ def test_the_hand_over_consists_of_actions_giskard_knows(
 ) -> None:
     """
     Giskard runs in a process of its own and cannot load classes of the demonstration.
-
-    The sentence is the exception, since the executor replaces it before it sends the
-    plan.
     """
     demo = sys.modules["demo"]
-    demonstration = demo.GpsrDemonstration(
-        scene=demo.SceneName.KITCHEN.create_scene(), plan_model=None
-    )
+    demonstration = demo.GpsrDemonstration(plan_model=None)
     world = demonstration.build_simulated_world()
     [robot] = world.get_semantic_annotations_by_type(HSRB)
     [milk] = world.get_semantic_annotations_by_type(Milk)
     [operator] = world.get_semantic_annotations_by_type(Human)
     with world.modify_world():
         world.move_branch(milk.root, robot.all_arms[0].end_effector.tool_frame)
-    named_world = demo.NamedWorld.from_world(world=world, world_identifier="test")
+    named_world = sys.modules[demo.StepMapper.__module__].NamedWorld.from_world(
+        world=world, world_identifier="test"
+    )
     mapper = real_demo.HSRStepMapper(
         named_world=named_world,
         robot=robot,
@@ -79,9 +76,11 @@ def test_the_hand_over_consists_of_actions_giskard_knows(
         ),
     )
 
-    demonstration_modules = {demo.__name__, real_demo.__name__}
-    assert {
-        type(action)
-        for action in actions
-        if type(action).__module__ in demonstration_modules
-    } == {demo.Say}
+    demonstration_modules = {
+        demo.__name__,
+        real_demo.__name__,
+        demo.StepMapper.__module__,
+    }
+    assert not [
+        action for action in actions if type(action).__module__ in demonstration_modules
+    ]
