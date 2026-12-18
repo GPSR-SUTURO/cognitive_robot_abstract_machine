@@ -1,0 +1,383 @@
+# The commands of the official RoboCup@Home command generator, GPSR and EGPSR, with the
+# goal each part of a command sets. Template texts and word lists follow
+# github.com/RoboCupAtHome/CommandGenerator at fa8b9ad.
+#
+# A text names its slots in braces. {FOLLOWUP:key} is the text of a follow-up from
+# followup_choices[key], {art} the article of the word after it, and {objArt} the article
+# of an object to fetch, which everyday speech also calls "the". Every other slot is
+# either a word list below, or filled by the meanings of its part from the world:
+#   object       an object some words name, at a location, which later parts act on
+#   person       a person some words name, at a location, whom later parts act on
+#   go_to        the location the next object or person of the command is at
+#   arrive       a location the robot ends at, without anything else to do there
+#   operator     the location of the person who speaks the command
+#   count_objects, count_people, compare_objects, find_out   leave a result to tell
+#   tell, deliver, place, throw_away, escort                 add a fact to the goal
+#   unlocated_object   an object some words name, wherever it is, which later parts act on
+#   held_object        the object in the hand of the robot
+#   container          opens or closes a piece of furniture that opens
+#   answer             answers the question of a person
+#   refusal            asks for something the robot cannot do
+
+words:
+  takeVerb: [take, get, grasp, fetch]
+  placeVerb: [put, place]
+  deliverVerb: [bring, give, deliver]
+  bringVerb: [bring, give]
+  goVerb: [go, navigate]
+  findVerb: [find, locate, look for]
+  talkVerb: [tell, say]
+  meetVerb: [meet]
+  tellVerb: [tell]
+  greetVerb: [greet, salute, say hello to, introduce yourself to]
+  countVerb: [tell me how many]
+  followVerb: [follow]
+  guideVerb: [guide, escort, take, lead]
+  deliverPrep: [to]
+  inLocPrep: [in]
+  fromLocPrep: [from]
+  toLocPrep: [to]
+  atLocPrep: [at]
+  talkPrep: [to]
+  onLocPrep: ["on"]
+  tellMeVerb: [tell me]
+  answerRequest: [answer my question]
+
+# Further words that every style but the official one draws from too, so that the
+# official style stays what the official generator writes. Each of them reads as correct
+# English in every template that uses its slot.
+everyday_words:
+  takeVerb: [grab]
+  placeVerb: [set, leave]
+  deliverVerb: [hand, pass]
+  bringVerb: [get, fetch, hand]
+  goVerb: [move, drive, head]
+  findVerb: [search for]
+  meetVerb: [visit]
+  greetVerb: [welcome, say hi to]
+  countVerb: [let me know how many, count and tell me how many]
+  followVerb: [go after, walk behind]
+  guideVerb: [bring, accompany]
+  tellMeVerb: [let me know]
+  answerRequest: [answer a question for me, reply to my question, respond to my question]
+
+# The features of a person the slot {persInfo} asks for.
+person_information: [name, pose, gesture]
+
+# What the robot says for each topic of the slot {talk}.
+talk:
+  something about yourself: <about_myself>
+  the time: <time>
+  what day is today: <today>
+  what day is tomorrow: <tomorrow>
+  your teams name: <team_name>
+  your teams country: <team_country>
+  your teams affiliation: <team_affiliation>
+  the day of the week: <weekday>
+  the day of the month: <day_of_month>
+
+# Further topics for every style but the official one.
+everyday_talk:
+  who you are: <about_myself>
+  the current time: <time>
+  today's weekday: <weekday>
+  which team you are on: <team_name>
+  the name of your team: <team_name>
+
+templates:
+  goToLoc:
+    text: "{goVerb} {toLocPrep} the {loc_room} then {FOLLOWUP:atLoc}"
+    meanings:
+      - {kind: go_to, location: loc_room}
+  takeObjFromPlcmt:
+    text: "{takeVerb} {objArt} {obj_singCat} {fromLocPrep} the {plcmtLoc} and {FOLLOWUP:hasObj}"
+    meanings:
+      - {kind: object, object_words: obj_singCat, location: plcmtLoc}
+  findPrsInRoom:
+    text: "{findVerb} a {gestPers_posePers} {inLocPrep} the {room} and {FOLLOWUP:foundPers}"
+    meanings:
+      - {kind: person, person_words: gestPers_posePers, location: room}
+  findObjInRoom:
+    text: "{findVerb} {objArt} {obj_singCat} {inLocPrep} the {room} then {FOLLOWUP:foundObj}"
+    meanings:
+      - {kind: object, object_words: obj_singCat, location: room}
+  meetPrsAtBeac:
+    text: "{meetVerb} {name} {inLocPrep} the {room} and {FOLLOWUP:foundPers}"
+    meanings:
+      - {kind: person, person_words: name, location: room}
+  countObjOnPlcmt:
+    text: "{countVerb} {plurCat} there are {onLocPrep} the {plcmtLoc}"
+    meanings:
+      - {kind: count_objects, object_words: plurCat, location: plcmtLoc}
+      - {kind: tell, text: result, listener: operator}
+  countPrsInRoom:
+    text: "{countVerb} {gestPersPlur_posePersPlur} are {inLocPrep} the {room}"
+    meanings:
+      - {kind: count_people, person_words: gestPersPlur_posePersPlur, location: room}
+      - {kind: tell, text: result, listener: operator}
+  tellPrsInfoInLoc:
+    text: "{tellVerb} me the {persInfo} of the person {inRoom_atLoc}"
+    meanings:
+      - {kind: person, person_words: person, location: inRoom_atLoc}
+      - {kind: find_out}
+      - {kind: tell, text: result, listener: operator}
+  tellObjPropOnPlcmt:
+    text: "{tellVerb} me what is the {objComp} object {onLocPrep} the {plcmtLoc}"
+    meanings:
+      - {kind: compare_objects, object_words: object, location: plcmtLoc}
+      - {kind: tell, text: result, listener: operator}
+  talkInfoToGestPrsInRoom:
+    text: "{talkVerb} {talk} {talkPrep} the {gestPers} {inLocPrep} the {room}"
+    meanings:
+      - {kind: person, person_words: gestPers, location: room}
+      - {kind: tell, text: talk, listener: person}
+  followNameFromBeacToRoom:
+    text: "{followVerb} {name} {fromLocPrep} the {loc} {toLocPrep} the {room}"
+    meanings:
+      - {kind: person, person_words: name, location: loc}
+      - {kind: escort, action: follow, destination: room}
+  guideNameFromBeacToBeac:
+    text: "{guideVerb} {name} {fromLocPrep} the {loc} {toLocPrep} the {loc_room}"
+    meanings:
+      - {kind: person, person_words: name, location: loc}
+      - {kind: escort, action: guide, destination: loc_room}
+  guidePrsFromBeacToBeac:
+    text: "{guideVerb} the {gestPers_posePers} {fromLocPrep} the {loc} {toLocPrep} the {loc_room}"
+    meanings:
+      - {kind: person, person_words: gestPers_posePers, location: loc}
+      - {kind: escort, action: guide, destination: loc_room}
+  guideClothPrsFromBeacToBeac:
+    text: "{guideVerb} the person wearing {art} {colorClothe} {fromLocPrep} the {loc} {toLocPrep} the {loc_room}"
+    meanings:
+      - {kind: person, person_words: colorClothe, location: loc}
+      - {kind: escort, action: guide, destination: loc_room}
+  bringMeObjFromPlcmt:
+    text: "{bringVerb} me {objArt} {obj} {fromLocPrep} the {plcmtLoc}"
+    meanings:
+      - {kind: object, object_words: obj, location: plcmtLoc}
+      - {kind: deliver, recipient: operator}
+  tellCatPropOnPlcmt:
+    text: "{tellVerb} me what is the {objComp} {singCat} {onLocPrep} the {plcmtLoc}"
+    meanings:
+      - {kind: compare_objects, object_words: singCat, location: plcmtLoc}
+      - {kind: tell, text: result, listener: operator}
+  greetClothDscInRm:
+    text: "{greetVerb} the person wearing {art} {colorClothe} {inLocPrep} the {room} and {FOLLOWUP:foundPers}"
+    meanings:
+      - {kind: person, person_words: colorClothe, location: room}
+      - {kind: tell, text: greeting, listener: person}
+  greetNameInRm:
+    text: "{greetVerb} {name} {inLocPrep} the {room} and {FOLLOWUP:foundPers}"
+    meanings:
+      - {kind: person, person_words: name, location: room}
+      - {kind: tell, text: greeting, listener: person}
+  meetNameAtLocThenFindInRm:
+    text: "{meetVerb} {name} {atLocPrep} the {loc} then {findVerb} them {inLocPrep} the {room}"
+    meanings:
+      - {kind: person, person_words: name, location: loc, walks_to: room}
+  countClothPrsInRoom:
+    text: "{countVerb} people {inLocPrep} the {room} are wearing {colorClothes}"
+    meanings:
+      - {kind: count_people, person_words: colorClothes, location: room}
+      - {kind: tell, text: result, listener: operator}
+  tellPrsInfoAtLocToPrsAtLoc:
+    text: "{tellVerb} the {persInfo} of the person {atLocPrep} the {loc} to the person {atLocPrep} the {loc2}"
+    meanings:
+      - {kind: person, person_words: person, location: loc}
+      - {kind: find_out}
+      - {kind: person, person_words: person, location: loc2}
+      - {kind: tell, text: result, listener: person}
+  followPrsAtLoc:
+    text: "{followVerb} the {gestPers_posePers} {inRoom_atLoc}"
+    meanings:
+      - {kind: person, person_words: gestPers_posePers, location: inRoom_atLoc}
+      - {kind: escort, action: follow}
+
+followups:
+  findObj:
+    text: "{findVerb} {objArt} {obj_singCat} and {FOLLOWUP:foundObj}"
+    meanings:
+      - {kind: object, object_words: obj_singCat, location: here}
+  findPrs:
+    text: "{findVerb} the {gestPers_posePers} and {FOLLOWUP:foundPers}"
+    meanings:
+      - {kind: person, person_words: gestPers_posePers, location: here}
+  meetName:
+    text: "{meetVerb} {name} and {FOLLOWUP:foundPers}"
+    meanings:
+      - {kind: person, person_words: name, location: here}
+  placeObjOnPlcmt:
+    text: "{placeVerb} it {onLocPrep} the {plcmtLoc2}"
+    meanings:
+      - {kind: place, location: plcmtLoc2}
+  putObjInTrash:
+    text: "throw it in the trash"
+    meanings:
+      - {kind: throw_away}
+  deliverObjToMe:
+    text: "{deliverVerb} it to me"
+    meanings:
+      - {kind: deliver, recipient: operator}
+  deliverObjToPrsInRoom:
+    text: "{deliverVerb} it {deliverPrep} the {gestPers_posePers} {inLocPrep} the {room}"
+    meanings:
+      - {kind: person, person_words: gestPers_posePers, location: room}
+      - {kind: deliver, recipient: person}
+  deliverObjToNameAtBeac:
+    text: "{deliverVerb} it {deliverPrep} {name} {inLocPrep} the {room}"
+    meanings:
+      - {kind: person, person_words: name, location: room}
+      - {kind: deliver, recipient: person}
+  talkInfo:
+    text: "{talkVerb} {talk}"
+    meanings:
+      - {kind: tell, text: talk, listener: person}
+  followPrs:
+    text: "{followVerb} them"
+    meanings:
+      - {kind: escort, action: follow}
+  followPrsToRoom:
+    text: "{followVerb} them {toLocPrep} the {loc2_room2}"
+    meanings:
+      - {kind: escort, action: follow, destination: loc2_room2}
+  guidePrsToBeacon:
+    text: "{guideVerb} them {toLocPrep} the {loc2_room2}"
+    meanings:
+      - {kind: escort, action: guide, destination: loc2_room2}
+  takeObj:
+    text: "{takeVerb} it and {FOLLOWUP:hasObj}"
+    meanings: []
+
+followup_choices:
+  atLoc: [findPrs, meetName, findObj]
+  foundPers: [talkInfo, followPrs, followPrsToRoom, guidePrsToBeacon]
+  foundObj: [takeObj]
+  hasObj: [putObjInTrash, placeObjOnPlcmt, deliverObjToMe, deliverObjToPrsInRoom, deliverObjToNameAtBeac]
+  request:
+    - goToLoc
+    - takeObjFromPlcmt
+    - findPrsInRoom
+    - findObjInRoom
+    - meetPrsAtBeac
+    - countObjOnPlcmt
+    - countPrsInRoom
+    - tellPrsInfoInLoc
+    - tellObjPropOnPlcmt
+    - talkInfoToGestPrsInRoom
+    - followNameFromBeacToRoom
+    - guideNameFromBeacToBeac
+    - guidePrsFromBeacToBeac
+    - guideClothPrsFromBeacToBeac
+    - bringMeObjFromPlcmt
+    - tellCatPropOnPlcmt
+    - greetClothDscInRm
+    - greetNameInRm
+    - meetNameAtLocThenFindInRm
+    - countClothPrsInRoom
+    - tellPrsInfoAtLocToPrsAtLoc
+    - followPrsAtLoc
+
+# The families of EGPSR. The official generator words the trash family as the setup of
+# the referee, "Put an object on the floor {inRoom}"; here it is the command to the
+# robot that the setup implies, in the words of the GPSR follow-ups.
+egpsr_templates:
+  personRequest:
+    stands_alone: true
+    text: "There is a person {atLocPrep} the {loc}, their request is: {FOLLOWUP:request}"
+    meanings:
+      - {kind: operator, location: loc}
+  trashOnFloor:
+    text: "{takeVerb} the object on the floor {inLocPrep} the {room} and throw it in the trash"
+    meanings:
+      - {kind: object, object_words: object, location: room, on_floor: true}
+      - {kind: throw_away}
+
+# The commands that only send the robot somewhere, which the official generator does not
+# know either.
+navigation_templates:
+  goToPlace:
+    text: "{goVerb} {toLocPrep} the {loc_room}"
+    meanings:
+      - {kind: arrive, location: loc_room}
+
+# The commands of a household, which the official generator does not know. They are
+# written with the word lists above, and stand alone or follow the other commands.
+household_templates:
+  openContainer:
+    text: "open the {container}"
+    meanings:
+      - {kind: container, location: container, is_open: true}
+  closeContainer:
+    text: "close the {container}"
+    meanings:
+      - {kind: container, location: container, is_open: false}
+  bringMeObj:
+    text: "{bringVerb} me {objArt} {obj}"
+    meanings:
+      - {kind: unlocated_object, object_words: obj}
+      - {kind: deliver, recipient: operator}
+  putObjOnPlcmt:
+    text: "{placeVerb} {objArt} {obj} {onLocPrep} the {plcmtLoc}"
+    meanings:
+      - {kind: unlocated_object, object_words: obj}
+      - {kind: place, location: plcmtLoc}
+  putObjInContainer:
+    text: "{placeVerb} {objArt} {obj} {inLocPrep} the {container}"
+    meanings:
+      - {kind: unlocated_object, object_words: obj}
+      - {kind: place, location: container}
+  placeHeldObj:
+    text: "{placeVerb} the {obj} you are holding {onLocPrep} the {plcmtLoc}"
+    meanings:
+      - {kind: held_object, object_words: obj}
+      - {kind: place, location: plcmtLoc}
+  tellMeTalk:
+    text: "{tellMeVerb} {talk}"
+    meanings:
+      - {kind: tell, text: talk, listener: operator}
+  answerMyQuestion:
+    text: "{answerRequest}"
+    meanings:
+      - {kind: answer, listener: operator}
+  answerPrsQuestion:
+    text: "answer the question of the {gestPers_posePers} {inLocPrep} the {room}"
+    meanings:
+      - {kind: person, person_words: gestPers_posePers, location: room}
+      - {kind: answer, listener: person}
+  openSurface:
+    text: "open the {plcmtLoc}"
+    meanings:
+      - {kind: refusal, location: plcmtLoc}
+  takeFurniture:
+    text: "{takeVerb} the {loc}"
+    meanings:
+      - {kind: refusal, location: loc}
+
+# The patterns that turn a command into a polite request, with the command as {command}.
+polite_requests:
+  - "Could you {command}, please?"
+  - "Could you please {command}?"
+  - "Would you {command}?"
+  - "Would you please {command}?"
+  - "Can you {command}?"
+  - "Can you please {command}?"
+  - "Please {command}."
+  - "Robot, please {command}."
+  - "Hey, could you {command}?"
+  - "I would like you to {command}."
+  - "I want you to {command}."
+  - "I need you to {command}."
+  - "I would appreciate it if you could {command}."
+  - "Would you be so kind as to {command}?"
+  - "Do me a favor and {command}."
+  - "Your task is to {command}."
+
+# What joins the commands of an instruction. The official style keeps its connector.
+official_connector: ", then "
+connectors: [", then ", ", and then "]
+# Only where no polite request wraps the commands.
+sentence_connectors: [". Then ", ". After that, "]
+
+# The fillers a transcribed sentence may start with, or may have before a "the".
+hesitations: [uh, um]
+openers: [okay, so, hey robot]

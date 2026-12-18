@@ -1,0 +1,18 @@
+# What fine-tuning needs, in the versions it was tested with. Install it from the repository root,
+# as cramspeech/README.md describes.
+unsloth==2026.11.3
+unsloth-zoo==2026.11.3
+trl==1.15.0
+transformers==5.17.0
+peft==0.21.2
+accelerate==1.15.0
+bitsandbytes==0.50.2
+datasets==4.8.5
+gguf==0.19.0
+tensorboard==2.21.0
+-e ./krrood/krrood-core
+-e ./krrood/krrood-serialization
+-e ./krrood/krrood-code-generation
+-e ./krrood/krrood-rustworkx-utils
+-e ./krrood/krrood-eql
+-e ./krrood/krrood-ontomatic
