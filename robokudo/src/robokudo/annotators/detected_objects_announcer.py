@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from enum import StrEnum
 from importlib.util import find_spec
 
 from py_trees.common import Status
@@ -16,7 +17,16 @@ from robokudo.annotators.exceptions import RobotVoiceMessagesUnavailable
 from robokudo.types.annotation import Classification
 from robokudo.types.scene import ObjectHypothesis
 from semantic_digital_twin.adapters.ros.node_registry import ROSNodeRegistry
-from semantic_digital_twin.robots.hsrb import HSRBSpeechEngine
+
+
+# %% robot voice
+class RobotVoiceInput(StrEnum):
+    """The input of the HSR's running speech engine."""
+
+    TOPIC = "/talk_request"
+    """Topic the speech engine reads the sentences to say from."""
+    MESSAGE = "tmc_voice_msgs/msg/Voice"
+    """Message type of the sentences, provided by the robot's ROS workspace."""
 
 
 # %% announcer
@@ -59,16 +69,15 @@ class DetectedObjectsAnnouncer(BaseAnnotator):
         :raises RobotVoiceMessagesUnavailable: If the robot's ROS workspace
             is not sourced.
         """
-        message_type = HSRBSpeechEngine.message_type
-        if find_spec(message_type.split("/")[0]) is None:
-            raise RobotVoiceMessagesUnavailable(message_type=message_type)
-        self.voice_message_type = get_message(message_type)
+        if find_spec(RobotVoiceInput.MESSAGE.split("/")[0]) is None:
+            raise RobotVoiceMessagesUnavailable(message_type=RobotVoiceInput.MESSAGE)
+        self.voice_message_type = get_message(RobotVoiceInput.MESSAGE)
         self.publisher = (
             ROSNodeRegistry()
             .get()
             .create_publisher(
                 self.voice_message_type,
-                HSRBSpeechEngine.topic,
+                RobotVoiceInput.TOPIC,
                 self.descriptor.parameters.queue_size,
             )
         )
@@ -81,11 +90,10 @@ class DetectedObjectsAnnouncer(BaseAnnotator):
         :return: SUCCESS after publishing.
         """
         sentence = self.describe_detected_objects()
-        self.publisher.publish(
-            HSRBSpeechEngine.create_message(
-                message_class=self.voice_message_type, sentence=sentence
-            )
-        )
+        message = self.voice_message_type()
+        message.language = self.voice_message_type.ENGLISH
+        message.sentence = sentence
+        self.publisher.publish(message)
         self.feedback_message = sentence
         return Status.SUCCESS
 
