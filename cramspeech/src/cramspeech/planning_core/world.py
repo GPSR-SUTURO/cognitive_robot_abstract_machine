@@ -32,6 +32,11 @@ class PlaceCapability(StrEnum):
     A person can sit on it.
     """
 
+    BED = "bed"
+    """
+    A person can lie on it.
+    """
+
     TRASH_RECEPTACLE = "trash_receptacle"
     """
     Trash is thrown into it.
@@ -59,6 +64,13 @@ class RoomNode:
     """
     The words for its type, such as ``living room``.
     """
+
+    @property
+    def names(self) -> frozenset[str]:
+        """
+        The words that name the room, in lower case.
+        """
+        return frozenset({self.identifier.casefold(), self.kind.casefold()})
 
 
 @dataclass(frozen=True, kw_only=True)
