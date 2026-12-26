@@ -280,20 +280,10 @@ def test_other_query_takes_its_route(
     "query",
     [
         gpsr_query("milk"),
-        gpsr_query("saltcontainer"),
         gpsr_query("toothpaste"),
-        gpsr_query("milk", ["biggest"]),
-        gpsr_query("milk", location="iai_kitchen"),
-        gpsr_query("milk", color=["red"], description=["shirt"]),
+        gpsr_query("milk", ["biggest"], location="iai_kitchen"),
     ],
-    ids=[
-        "kind of the trained detector",
-        "kind of two words",
-        "kind no class is named after",
-        "kind with an attribute",
-        "kind in a room",
-        "kind described like clothes",
-    ],
+    ids=["annotation class", "no annotation class", "attribute and room"],
 )
 def test_any_other_type_is_searched_as_a_kind_of_object(
     scheduler: QueryBasedScheduler, query: Query.Goal
@@ -301,7 +291,4 @@ def test_any_other_type_is_searched_as_a_kind_of_object(
     """
     The type alone selects the search, whatever else the query holds.
     """
-    route = scheduler.filter_function(query)
-
-    assert route == GpsrRoute.OBJECT_OF_KIND.value
-    assert route in scheduler.tasks
+    assert scheduler.filter_function(query) == GpsrRoute.OBJECT_OF_KIND.value

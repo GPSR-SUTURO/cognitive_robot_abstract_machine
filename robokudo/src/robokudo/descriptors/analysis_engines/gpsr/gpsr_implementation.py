@@ -52,6 +52,9 @@ from robokudo.descriptors.analysis_engines.gpsr.subtree_object_in_room import (
 from robokudo.descriptors.analysis_engines.gpsr.subtree_object_detection_pipeline import (
     Subtree as ObjectDetectionPipelineSubtree,
 )
+from robokudo.descriptors.analysis_engines.gpsr.subtree_object_of_kind import (
+    Subtree as ObjectOfKindSubtree,
+)
 from robokudo.descriptors.analysis_engines.gpsr.subtree_open_vocabulary_pipeline import (
     Subtree as OpenVocabularySubtree,
 )
@@ -60,9 +63,6 @@ from robokudo.descriptors.analysis_engines.gpsr.subtree_pointing_pipeline import
 )
 from robokudo.descriptors.analysis_engines.gpsr.subtree_waving_raising_pipeline import (
     Subtree as WavingRaisingSubtree,
-)
-from robokudo.descriptors.analysis_engines.object_detection import (
-    Subtree as ObjectOfKindSubtree,
 )
 from robokudo.descriptors.factories.cr_descriptor_factory import (
     CollectionReaderDescriptorFactory,

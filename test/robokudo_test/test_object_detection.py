@@ -15,7 +15,6 @@ from typing_extensions import TYPE_CHECKING
 
 from robokudo.annotators import open_vocabulary_object_detection_annotator
 from robokudo.annotators.cluster_position import ClusterPositionAnnotator
-from robokudo.annotators.collection_reader import CollectionReaderAnnotator
 from robokudo.annotators.lambda_function import LambdaFunctionAnnotator
 from robokudo.annotators.mask_point_cloud import MaskPointCloudAnnotator
 from robokudo.annotators.open_vocabulary_object_detection_annotator import (
@@ -149,21 +148,6 @@ def test_the_masks_come_from_the_segmentation_model_of_robokudo(
         / "models"
         / default_parameters.segment_anything_model_path
     )
-
-
-def test_the_subtree_does_not_read_the_camera(
-    pipeline_without_models: Pipeline,
-) -> None:
-    """
-    A pipeline that has read the camera already can run the subtree alone.
-    """
-    [camera] = [
-        behaviour
-        for behaviour in pipeline_without_models.iterate()
-        if isinstance(behaviour, CollectionReaderAnnotator)
-    ]
-
-    assert camera.parent is pipeline_without_models
 
 
 # %% what the answer calls what was found
