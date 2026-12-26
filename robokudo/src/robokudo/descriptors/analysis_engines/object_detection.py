@@ -115,16 +115,11 @@ class AnalysisEngine(AnalysisEngineInterface):
         )
         return [words] + [f"{words} {package_word}" for package_word in PackageWord]
 
-    def implementation(self) -> Pipeline:
+    def create_search(self) -> Sequence:
         """
-        :return: The pipeline that reads the camera, searches for the words of the
-            queried kind, and answers with where it found them.
+        :return: The steps that search the image the camera took for the words of the
+            queried kind, and answer with where they found them.
         """
-        camera = CollectionReaderAnnotator(
-            descriptor=CollectionReaderDescriptorFactory.create_descriptor(
-                camera="hsr_ros2"
-            )
-        )
         detector_descriptor = OpenVocabularyObjectDetectionDescriptor()
         detector_parameters = detector_descriptor.parameters
         detector_parameters.precision_mode = True
@@ -178,13 +173,9 @@ class AnalysisEngine(AnalysisEngineInterface):
                 filter_function=select_route,
             )
         )
-        pipeline = Pipeline("ObjectDetection")
-        pipeline.add_children(
+        search = Sequence(name="Object Search", memory=True)
+        search.add_children(
             [
-                pipeline_init(),
-                QueryAnnotator(),
-                camera,
-                ImagePreprocessorAnnotator(),
                 task_scheduling,
                 detector,
                 LambdaFunctionAnnotator(
@@ -195,6 +186,27 @@ class AnalysisEngine(AnalysisEngineInterface):
                 ClusterPositionAnnotator(),
                 WorldUpdatingAnnotator(),
                 GenerateQueryResult(),
+            ]
+        )
+        return search
+
+    def implementation(self) -> Pipeline:
+        """
+        :return: The pipeline that reads the camera and runs :meth:`create_search`.
+        """
+        camera = CollectionReaderAnnotator(
+            descriptor=CollectionReaderDescriptorFactory.create_descriptor(
+                camera="hsr_ros2"
+            )
+        )
+        pipeline = Pipeline("ObjectDetection")
+        pipeline.add_children(
+            [
+                pipeline_init(),
+                QueryAnnotator(),
+                camera,
+                ImagePreprocessorAnnotator(),
+                self.create_search(),
             ]
         )
         return pipeline

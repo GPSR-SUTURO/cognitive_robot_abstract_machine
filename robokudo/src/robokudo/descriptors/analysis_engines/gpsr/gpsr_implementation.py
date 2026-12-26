@@ -61,6 +61,9 @@ from robokudo.descriptors.analysis_engines.gpsr.subtree_pointing_pipeline import
 from robokudo.descriptors.analysis_engines.gpsr.subtree_waving_raising_pipeline import (
     Subtree as WavingRaisingSubtree,
 )
+from robokudo.descriptors.analysis_engines.object_detection import (
+    AnalysisEngine as ObjectDetectionEngine,
+)
 from robokudo.descriptors.factories.cr_descriptor_factory import (
     CollectionReaderDescriptorFactory,
 )
@@ -90,6 +93,10 @@ class GpsrRoute(StrEnum):
     OBJECT_DETECTION = "ObjectDetectionPipeline"
     """
     Objects found by the trained detector.
+    """
+    OBJECT_OF_KIND = "ObjectOfKindPipeline"
+    """
+    Objects of the kind the query type names, such as ``milk``, found by text.
     """
     POINTING = "PointingPipeline"
     """
@@ -182,7 +189,9 @@ class AnalysisEngine(AnalysisEngineInterface):
         Create the collection reader for the camera configuration ``hsr_ros2``.
         """
         self.collection_reader = CollectionReaderAnnotator(
-            descriptor=CollectionReaderDescriptorFactory.create_descriptor(camera="hsr_ros2")
+            descriptor=CollectionReaderDescriptorFactory.create_descriptor(
+                camera="hsr_ros2"
+            )
         )
 
     @catch_and_raise_to_blackboard
@@ -276,12 +285,15 @@ class AnalysisEngine(AnalysisEngineInterface):
                 if attribute:
                     return None
                 return GpsrRoute.OBJECT_DETECTION.value
-            return None
+            if query.obj.type in QueryType:
+                return None
+            return GpsrRoute.OBJECT_OF_KIND.value
 
         task_trees = {
             GpsrRoute.WAVING_RAISING.value: WavingRaisingSubtree().implementation(),
             GpsrRoute.HUMAN_POSTURE.value: HumanPostureSubtree().implementation(),
             GpsrRoute.OBJECT_DETECTION.value: ObjectDetectionPipelineSubtree().implementation(),
+            GpsrRoute.OBJECT_OF_KIND.value: ObjectDetectionEngine().create_search(),
             GpsrRoute.POINTING.value: PointingSubtree().implementation(),
             GpsrRoute.OPEN_VOCABULARY.value: OpenVocabularySubtree(
                 object_attributes=object_attributes,
