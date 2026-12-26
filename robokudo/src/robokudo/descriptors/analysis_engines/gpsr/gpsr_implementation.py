@@ -62,7 +62,7 @@ from robokudo.descriptors.analysis_engines.gpsr.subtree_waving_raising_pipeline 
     Subtree as WavingRaisingSubtree,
 )
 from robokudo.descriptors.analysis_engines.object_detection import (
-    AnalysisEngine as ObjectDetectionEngine,
+    Subtree as ObjectOfKindSubtree,
 )
 from robokudo.descriptors.factories.cr_descriptor_factory import (
     CollectionReaderDescriptorFactory,
@@ -293,7 +293,7 @@ class AnalysisEngine(AnalysisEngineInterface):
             GpsrRoute.WAVING_RAISING.value: WavingRaisingSubtree().implementation(),
             GpsrRoute.HUMAN_POSTURE.value: HumanPostureSubtree().implementation(),
             GpsrRoute.OBJECT_DETECTION.value: ObjectDetectionPipelineSubtree().implementation(),
-            GpsrRoute.OBJECT_OF_KIND.value: ObjectDetectionEngine().create_search(),
+            GpsrRoute.OBJECT_OF_KIND.value: ObjectOfKindSubtree().implementation(),
             GpsrRoute.POINTING.value: PointingSubtree().implementation(),
             GpsrRoute.OPEN_VOCABULARY.value: OpenVocabularySubtree(
                 object_attributes=object_attributes,

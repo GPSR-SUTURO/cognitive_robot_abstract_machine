@@ -16,7 +16,7 @@ from py_trees.composites import Sequence
 from typing_extensions import TYPE_CHECKING
 
 from krrood.utils import recursive_subclasses
-from robokudo.analysis_engine import AnalysisEngineInterface
+from robokudo.analysis_engine import AnalysisEngineInterface, SubtreeInterface
 from robokudo.annotators.cluster_position import ClusterPositionAnnotator
 from robokudo.annotators.collection_reader import CollectionReaderAnnotator
 from robokudo.annotators.image_preprocessor import ImagePreprocessorAnnotator
@@ -78,8 +78,8 @@ class ObjectRoute(StrEnum):
     """Find the objects of the queried kind."""
 
 
-# %% analysis engine
-class AnalysisEngine(AnalysisEngineInterface):
+# %% subtree
+class Subtree(SubtreeInterface):
     """
     Detect the objects of the kind a query names and answer with their positions.
 
@@ -89,9 +89,9 @@ class AnalysisEngine(AnalysisEngineInterface):
 
     def name(self) -> str:
         """
-        :return: The name of this analysis engine.
+        :return: The name of this subtree.
         """
-        return "object_detection"
+        return "object_of_kind"
 
     @staticmethod
     def describe_kind(*, kind: str) -> list[str]:
@@ -115,10 +115,10 @@ class AnalysisEngine(AnalysisEngineInterface):
         )
         return [words] + [f"{words} {package_word}" for package_word in PackageWord]
 
-    def create_search(self) -> Sequence:
+    def implementation(self) -> Sequence:
         """
-        :return: The steps that search the image the camera took for the words of the
-            queried kind, and answer with where they found them.
+        :return: The sequence that searches the image the pipeline has read for the
+            words of the queried kind, and answers with where it found them.
         """
         detector_descriptor = OpenVocabularyObjectDetectionDescriptor()
         detector_parameters = detector_descriptor.parameters
@@ -173,8 +173,8 @@ class AnalysisEngine(AnalysisEngineInterface):
                 filter_function=select_route,
             )
         )
-        search = Sequence(name="Object Search", memory=True)
-        search.add_children(
+        sequence = Sequence(name=self.name(), memory=True)
+        sequence.add_children(
             [
                 task_scheduling,
                 detector,
@@ -188,11 +188,24 @@ class AnalysisEngine(AnalysisEngineInterface):
                 GenerateQueryResult(),
             ]
         )
-        return search
+        return sequence
+
+
+# %% analysis engine
+class AnalysisEngine(AnalysisEngineInterface):
+    """
+    Read the camera of the HSR and run :class:`Subtree` on its image.
+    """
+
+    def name(self) -> str:
+        """
+        :return: The name of this analysis engine.
+        """
+        return "object_detection"
 
     def implementation(self) -> Pipeline:
         """
-        :return: The pipeline that reads the camera and runs :meth:`create_search`.
+        :return: The pipeline that reads the camera and answers the query.
         """
         camera = CollectionReaderAnnotator(
             descriptor=CollectionReaderDescriptorFactory.create_descriptor(
@@ -206,7 +219,7 @@ class AnalysisEngine(AnalysisEngineInterface):
                 QueryAnnotator(),
                 camera,
                 ImagePreprocessorAnnotator(),
-                self.create_search(),
+                Subtree().implementation(),
             ]
         )
         return pipeline

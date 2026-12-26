@@ -25,9 +25,6 @@ from robokudo.descriptors.analysis_engines.gpsr import gpsr_implementation
 from robokudo.descriptors.analysis_engines.gpsr.gpsr_implementation import (
     AnalysisEngine,
 )
-from robokudo.descriptors.analysis_engines.object_detection import (
-    AnalysisEngine as ObjectDetectionEngine,
-)
 from robokudo.utils.file_loader import FileLoader
 from typing_extensions import TYPE_CHECKING
 
@@ -151,33 +148,18 @@ def scene() -> GpsrScene:
 
 
 @pytest.fixture
-def placeholder_subtrees(monkeypatch: pytest.MonkeyPatch) -> None:
+def gpsr_tree(node: Node, monkeypatch: pytest.MonkeyPatch) -> Behaviour:
     """
-    Replace every GPSR subtree by a :class:`PlaceholderSubtree`.
-
+    :param node: The shared ROS node.
     :param monkeypatch: Replaces the subtrees.
+    :return: The GPSR tree with its real routing, every subtree it routes to replaced by
+        a :class:`PlaceholderSubtree`.
     """
     for module_attribute, value in list(vars(gpsr_implementation).items()):
         if isinstance(value, type) and issubclass(value, SubtreeInterface):
             monkeypatch.setattr(
                 gpsr_implementation, module_attribute, PlaceholderSubtree
             )
-
-
-@pytest.fixture
-def gpsr_tree(
-    node: Node, placeholder_subtrees: None, monkeypatch: pytest.MonkeyPatch
-) -> Behaviour:
-    """
-    :param node: The shared ROS node.
-    :param placeholder_subtrees: Replaces the subtrees.
-    :param monkeypatch: Replaces the search for objects of a kind.
-    :return: The GPSR tree with its real routing, everything it routes to replaced by a
-        placeholder.
-    """
-    monkeypatch.setattr(
-        ObjectDetectionEngine, "create_search", PlaceholderSubtree.implementation
-    )
     return AnalysisEngine().implementation()
 
 
