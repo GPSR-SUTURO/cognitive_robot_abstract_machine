@@ -50,6 +50,7 @@ def gpsr_routes() -> list[str]:
         GpsrRoute.HUMAN_POSTURE.value,
         GpsrRoute.OBJECT_IN_ROOM.value,
         GpsrRoute.OBJECT_DETECTION.value,
+        GpsrRoute.OBJECT_OF_KIND.value,
         GpsrRoute.OPEN_VOCABULARY.value,
         GpsrRoute.OPEN_VOCABULARY_IN_ROOM.value,
         GpsrRoute.POINTING.value,
@@ -262,14 +263,32 @@ def test_object_query_takes_its_route(
         (gpsr_query("recall"), GpsrRoute.BELIEF_LOOKUP.value),
         (gpsr_query("door"), GpsrRoute.DOOR.value),
         (gpsr_query(""), None),
-        (gpsr_query("animal"), None),
+        (gpsr_query("humans"), None),
     ],
-    ids=["recall", "door", "no type", "unknown type"],
+    ids=["recall", "door", "no type", "several persons"],
 )
 def test_other_query_takes_its_route(
     scheduler: QueryBasedScheduler, query: Query.Goal, route: str | None
 ) -> None:
     """
-    Select recall or door detection, or reject a missing or unknown type.
+    Select recall or door detection, or reject a missing type and one no route answers.
     """
     assert scheduler.filter_function(query) == route
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        gpsr_query("milk"),
+        gpsr_query("toothpaste"),
+        gpsr_query("milk", ["biggest"], location="iai_kitchen"),
+    ],
+    ids=["annotation class", "no annotation class", "attribute and room"],
+)
+def test_any_other_type_is_searched_as_a_kind_of_object(
+    scheduler: QueryBasedScheduler, query: Query.Goal
+) -> None:
+    """
+    The type alone selects the search, whatever else the query holds.
+    """
+    assert scheduler.filter_function(query) == GpsrRoute.OBJECT_OF_KIND.value
