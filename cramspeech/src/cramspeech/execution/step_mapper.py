@@ -5,16 +5,23 @@ Turning the steps of a plan into actions of a robot.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
+from enum import StrEnum
 
+import numpy as np
 from coraplex.datastructures.enums import DetectionTechnique
+from coraplex.locations.base import Location
 from coraplex.locations.locations import (
     FrontLocation,
     NavigableLocation,
     ReachabilityLocation,
 )
-from coraplex.perception import RoboKudoQuery, RoboKudoQueryTask
+from coraplex.perception import (
+    RoboKudoQuery,
+    RoboKudoQuerying,
+    RoboKudoQueryTask,
+)
 from coraplex.plans.context_extensions import RobotAccess
 from coraplex.robot_plans.actions.composite.carrying import CarryAction
 from coraplex.robot_plans.actions.composite.facing import FaceAndLookAtAction
@@ -41,7 +48,8 @@ from coraplex.robot_plans.actions.core.robot_body import ParkArmsAction
 from coraplex.robot_plans.actions.core.speech import TalkAction
 from krrood.entity_query_language.factories import a, variable
 from krrood.entity_query_language.verbalization.morphology import singular
-from krrood_spatial_math.spatial_types import Pose3Dimensional
+from krrood.patterns.float_enumeration import FloatEnum
+from krrood_spatial_math.spatial_types import Point3Dimensional, Pose3Dimensional
 from krrood_spatial_math.spatial_types_2_dimensional import (
     Point2Dimensional,
     Pose2Dimensional,
@@ -57,18 +65,21 @@ from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     Human,
     TrashCan,
 )
-from typing_extensions import TYPE_CHECKING
+from typing_extensions import TYPE_CHECKING, Iterator, Self
 
 from cramspeech.execution.named_world import NamedWorld
 from cramspeech.planning_core.plan_language import (
     CloseStep,
     CountObjectsStep,
+    CountPeopleStep,
     FindObjectStep,
+    FindOutStep,
     FindPersonStep,
     GiveStep,
     NavigateToLocationStep,
     NavigateToPersonStep,
     OpenStep,
+    PersonFeature,
     PersonReference,
     PickUpStep,
     PlaceStep,
@@ -80,11 +91,164 @@ from cramspeech.planning_core.plan_language import (
 if TYPE_CHECKING:
     from cramph.context import StatechartContext
     from cramph.node import StatechartNode
-    from coraplex.locations.base import Location
     from krrood.entity_query_language.query.match import Match
+    from robokudo_msgs.msg import ObjectDesignator
     from semantic_digital_twin.robots.robot_parts import AbstractRobot, Arm, RobotCamera
 
     from cramspeech.execution.introduction import RobotIntroduction
+
+
+# %% what people do
+class LookingHeight(FloatEnum):
+    """
+    How high above the floor the robot looks at people two to three meters away, in
+    meters, so that the picture shows what RoboKudo needs to recognize what they do.
+    """
+
+    HANDS = 1.6
+    """
+    From a hand above the head down to the hips, for gestures.
+    """
+
+    BODY = 1.0
+    """
+    From the head to the knees of somebody who stands.
+    """
+
+    LEGS = 0.6
+    """
+    From the shoulders to the feet of somebody who sits.
+    """
+
+
+class PersonActivity(StrEnum):
+    """
+    What people do, in the words of the GPSR pipeline of RoboKudo.
+    """
+
+    ANY = ""
+    """
+    Whatever the person does.
+    """
+
+    WAVING = "waving"
+    """
+    A hand waves.
+    """
+
+    RAISING_LEFT_ARM = "raising left arm"
+    """
+    The left arm is up.
+    """
+
+    RAISING_RIGHT_ARM = "raising right arm"
+    """
+    The right arm is up.
+    """
+
+    POINTING_LEFT = "pointing left"
+    """
+    An arm points to the left.
+    """
+
+    POINTING_RIGHT = "pointing right"
+    """
+    An arm points to the right.
+    """
+
+    SITTING = "sitting"
+    """
+    The person sits.
+    """
+
+    STANDING = "standing"
+    """
+    The person stands.
+    """
+
+    LYING = "lying"
+    """
+    The person lies.
+    """
+
+    @classmethod
+    def from_words(cls, *, words: str) -> Self | None:
+        """
+        :param words: What a plan calls people, such as ``persons raising their left
+            arm``.
+        :return: What they do, or nothing if RoboKudo does not recognize it.
+        """
+        spoken_words = {singular(word) for word in words.casefold().split()}
+        if spoken_words == {PersonReference.ANYBODY}:
+            return cls.ANY
+        return next(
+            (
+                activity
+                for activity in cls
+                if activity is not cls.ANY and set(activity.split()) <= spoken_words
+            ),
+            None,
+        )
+
+    @property
+    def looking_height(self) -> LookingHeight:
+        """
+        Where to look for people who do this.
+        """
+        match self:
+            case PersonActivity.STANDING:
+                return LookingHeight.BODY
+            case PersonActivity.SITTING | PersonActivity.LYING:
+                return LookingHeight.LEGS
+            case _:
+                return LookingHeight.HANDS
+
+    def to_query(self) -> RoboKudoQuery:
+        """
+        :return: The question for everybody in the picture who does this, or for
+            everybody if :meth:`is_done_by` has to tell them apart.
+        """
+        asks_for_everybody = self in (PersonActivity.ANY, PersonActivity.LYING)
+        return replace(
+            RoboKudoQuery.from_semantic_annotation(semantic_annotation=Human),
+            attributes=[] if asks_for_everybody else [self],
+        )
+
+    def is_done_by(self, *, designator: ObjectDesignator) -> bool:
+        """
+        :param designator: One person of the answer to :meth:`to_query`.
+        :return: Whether they do this, read from their posture for :attr:`LYING`.
+        """
+        return self is not PersonActivity.LYING or self in (
+            posture.casefold() for posture in designator.attribute
+        )
+
+
+# %% where to stand
+@dataclass(kw_only=True)
+class CurrentPoseFirstLocation(Location):
+    """
+    Where the robot stands now if its arm is long enough to reach the target from there,
+    then the poses of another location.
+    """
+
+    location: ReachabilityLocation
+    """
+    The other poses from which the arm reaches its target.
+    """
+
+    def candidates(self) -> Iterator[Pose2Dimensional]:
+        world = self.location.context.world
+        current_pose = Pose2Dimensional.from_pose(
+            pose=self.location.robot.root.global_pose, plane_frame=world.root
+        )
+        target = Point2Dimensional.from_pose(
+            pose=self.location.target_pose, plane_frame=world.root
+        )
+        distance = current_pose.position.euclidean_distance(other=target)
+        if float(distance) <= float(self.location.arm.approximate_length()):
+            yield current_pose
+        yield from self.location
 
 
 # %% turning plan steps into actions
@@ -121,7 +285,22 @@ class StepMapper:
 
     asks_robokudo_for_people: bool = False
     """
-    Whether RoboKudo is asked if it sees the person the robot drove up to.
+    Whether RoboKudo is asked if it sees the person the robot drove up to, and for the
+    people a plan describes.
+    """
+
+    looking_distance: float = 3.0
+    """
+    How far from the middle of a room or a place the robot looks for people there, in
+    meters, as far as the room allows.
+
+    RoboKudo measures up to 3.5 meters.
+    """
+
+    person_tolerance: float = 1.0
+    """
+    How far from where a person is known to be RoboKudo may see them, in meters along
+    the floor.
     """
 
     viewing_distances: tuple[float, ...] = (1.5, 1.6, 1.7, 1.8, 1.9, 2.0)
@@ -174,7 +353,23 @@ class StepMapper:
 
     last_answer: str | None = field(init=False, default=None)
     """
-    What the last comparing search or count found out.
+    What the last comparing search, count or look at a person found out.
+    """
+
+    seen_people: dict[str, dict[str, Pose3Dimensional]] = field(
+        init=False, default_factory=dict
+    )
+    """
+    Where the last look for some people at the current location showed whom, by what the
+    plan calls them and by the number the belief state of RoboKudo gives each of them.
+    """
+
+    seen_features: dict[str, dict[PersonFeature, str]] = field(
+        init=False, default_factory=dict
+    )
+    """
+    What RoboKudo recognized about the people of each :class:`FindOutStep` at the
+    current location, by what the plan calls them.
     """
 
     def __post_init__(self) -> None:
@@ -200,24 +395,39 @@ class StepMapper:
             ):
                 return SayToken.NOT_FOUND
             case NavigateToLocationStep():
-                self.location_identifier = step.location
+                self.enter_location(identifier=step.location)
                 return self.create_drive_to_location(identifier=step.location)
+            case FindPersonStep() if self.seen_people.get(step.person):
+                seen_at = self.locate_known_person(words=step.person)
+                return [FaceAtAction(look_target=seen_at)]
             case NavigateToPersonStep() | FindPersonStep():
                 return self.create_visit(words=step.person)
             case FindObjectStep():
                 return self.create_search(step=step)
             case CountObjectsStep():
                 return self.create_count(step=step)
+            case CountPeopleStep() if step.person in self.seen_people:
+                self.last_answer = str(len(self.seen_people[step.person]))
+                return [self.create_parking()]
+            case FindOutStep() if step.feature in self.seen_features.get(
+                step.person, {}
+            ):
+                self.last_answer = self.seen_features[step.person][step.feature]
+                return [self.create_parking()]
+            case FindOutStep(feature=PersonFeature.POSE | PersonFeature.GESTURE) if (
+                self.asks_robokudo_for_people
+            ):
+                return SayToken.NOT_FOUND
             case PickUpStep():
                 return self.create_pick_up(step=step)
             case PlaceStep():
-                self.location_identifier = step.location
+                self.enter_location(identifier=step.location)
                 return self.create_placing(identifier=step.location)
             case OpenStep():
-                self.location_identifier = step.location
+                self.enter_location(identifier=step.location)
                 return self.create_opening(identifier=step.location)
             case CloseStep():
-                self.location_identifier = step.location
+                self.enter_location(identifier=step.location)
                 return self.create_closing(identifier=step.location)
             case GiveStep():
                 return self.create_hand_over(words=step.person)
@@ -267,26 +477,73 @@ class StepMapper:
         return self.named_world.named_entities.floors[room].room_identifier
 
     # %% driving
+    def enter_location(self, *, identifier: str) -> None:
+        """
+        Take a room or a place as the current location, and forget whom the robot saw at
+        the last one.
+
+        :param identifier: The identifier of the room or the place.
+        """
+        self.location_identifier = identifier
+        self.seen_people.clear()
+        self.seen_features.clear()
+
+    def find_location_middle(self, *, identifier: str) -> Point3Dimensional:
+        """
+        :param identifier: The identifier of a room or a place.
+        :return: Its middle, relative to the root of the world.
+        """
+        return (
+            self.named_world.locations[identifier]
+            .bounding_box_collection_in_frame(reference_frame=self.context.world.root)
+            .bounding_box()
+            .center
+        )
+
     def create_drive_to_location(
-        self, *, identifier: str
+        self,
+        *,
+        identifier: str,
+        distance: float = 0.0,
+        number_of_directions: int = 16,
+        inset: float = 0.1,
     ) -> list[StatechartNode | Match]:
         """
         :param identifier: The identifier of a room or a place.
-        :return: The drive to a free spot near its middle, facing it.
+        :param distance: How far from its middle the robot is to stand, in meters.
+        :param number_of_directions: In how many directions from its middle a spot is
+            looked for.
+        :param inset: The share of the way back to the middle the robot keeps from the
+            outermost free spot.
+        :return: The drive to a free spot about that far from the middle, or as far as
+            the floor allows, facing the middle.
         """
         root = self.context.world.root
-        location = self.named_world.locations[identifier]
         floor = self.named_world.get_room(identifier=identifier).floor
         free_space = floor.navigable_space(
             robot=self.robot, margin=self.standing_clearance
         )
         middle = Point2Dimensional.from_point_3_dimensional(
-            point=location.bounding_box_collection_in_frame(reference_frame=root)
-            .bounding_box()
-            .center,
+            point=self.find_location_middle(identifier=identifier),
             plane_frame=free_space.search_space.reference_frame,
         )
-        spot = free_space.nearest_free_point(point=middle)
+        free_spots = [
+            free_space.nearest_free_point(
+                point=Point2Dimensional(
+                    x=middle.x + distance * math.cos(direction),
+                    y=middle.y + distance * math.sin(direction),
+                    reference_frame=middle.reference_frame,
+                )
+            )
+            for direction in np.linspace(
+                0, math.tau, number_of_directions, endpoint=False
+            )
+        ]
+        edge = max(
+            free_spots,
+            key=lambda free_spot: float(free_spot.euclidean_distance(other=middle)),
+        )
+        spot = free_space.nearest_free_point(point=edge + (middle - edge) * inset)
         goal = Pose2Dimensional(
             spot, yaw=math.atan2(float(middle.y - spot.y), float(middle.x - spot.x))
         )
@@ -372,7 +629,7 @@ class StepMapper:
         goal = next(iter(goals), None)
         if goal is None:
             return SayToken.CANNOT_DO
-        self.location_identifier = self.find_room_identifier(item=person)
+        self.enter_location(identifier=self.find_room_identifier(item=person))
         return [
             *self.create_drive(goal=goal),
             FaceAtAction(look_target=Pose3Dimensional(reference_frame=person.root)),
@@ -431,6 +688,187 @@ class StepMapper:
         label = self.named_world.item_nodes[self.held_object].label
         return [*drive, TalkAction(sentence=f"Here is the {label}.")]
 
+    # %% people the camera sees
+    def create_person_query(self, *, step: PlanStep) -> RoboKudoQuery | None:
+        """
+        :param step: The next step of the command.
+        :return: What to ask RoboKudo after :meth:`create_look_at_people`, before the
+            step is turned into actions. Nothing if the step needs no answer or RoboKudo
+            does not recognize whom it describes.
+        """
+        if not self.asks_robokudo_for_people:
+            return None
+        match step:
+            case FindOutStep(feature=PersonFeature.POSE | PersonFeature.GESTURE):
+                is_known = self.locate_known_person(words=step.person) is not None
+                activity = PersonActivity.ANY if is_known else None
+            case FindPersonStep() if self.find_person(words=step.person) is not None:
+                return None
+            case FindPersonStep() | CountPeopleStep():
+                activity = PersonActivity.from_words(words=step.person)
+            case _:
+                return None
+        return None if activity is None else activity.to_query()
+
+    def create_look_at_people(
+        self, *, step: FindPersonStep | CountPeopleStep | FindOutStep
+    ) -> list[StatechartNode | Match]:
+        """
+        :param step: A step :meth:`create_person_query` returned a question for.
+        :return: The look at the person the step finds something out about, else the
+            drive to where the robot sees most of the current location and the look at
+            it.
+        """
+        if isinstance(step, FindOutStep):
+            asks_for_pose = step.feature == PersonFeature.POSE
+            stands_at = self.locate_known_person(words=step.person)
+            look_target = Pose3Dimensional.from_xyz_rpy(
+                x=stands_at.x,
+                y=stands_at.y,
+                z=LookingHeight.BODY if asks_for_pose else LookingHeight.HANDS,
+                reference_frame=stands_at.reference_frame,
+            )
+            return [
+                FaceAtAction(look_target=look_target),
+                LookAtAction(look_target=look_target, camera=self.camera),
+            ]
+        ahead = Pose3Dimensional.from_xyz_rpy(
+            x=self.looking_distance,
+            z=PersonActivity.from_words(words=step.person).looking_height,
+            reference_frame=self.robot.root,
+        )
+        return [
+            *self.create_drive_to_location(
+                identifier=self.location_identifier, distance=self.looking_distance
+            ),
+            LookAtAction(look_target=ahead, camera=self.camera),
+        ]
+
+    def remember_people(
+        self,
+        *,
+        step: FindPersonStep | CountPeopleStep | FindOutStep,
+        designators: list[ObjectDesignator],
+    ) -> None:
+        """
+        Remember what one look at people showed.
+
+        :param step: A step :meth:`create_person_query` returned a question for.
+        :param designators: What RoboKudo answered to :meth:`create_person_query`.
+        """
+        if not isinstance(step, FindOutStep):
+            self.seen_people[step.person] = {
+                designator.uid: self.locate_person(designator=designator)
+                for designator in designators
+                if designator.pose and self.is_meant(designator=designator, step=step)
+            }
+            return
+        known_pose = self.locate_known_person(words=step.person)
+        seen_person = min(
+            (
+                designator
+                for designator in designators
+                if designator.pose
+                and self.is_seen_at(designator=designator, known_pose=known_pose)
+            ),
+            key=lambda designator: self.measure_offset(
+                designator=designator, known_pose=known_pose
+            ),
+            default=None,
+        )
+        self.seen_features[step.person] = (
+            {} if seen_person is None else self.read_features(designator=seen_person)
+        )
+
+    def locate_person(self, *, designator: ObjectDesignator) -> Pose3Dimensional:
+        """
+        :param designator: One person of an answer of RoboKudo.
+        :return: Where it sees them, relative to the root of the world.
+        """
+        world = self.context.world
+        return world.transform(
+            spatial_object=RoboKudoQuerying.pose_in(
+                world=world, pose_stamped=designator.pose[0]
+            ),
+            target_frame=world.root,
+        )
+
+    def is_meant(
+        self, *, designator: ObjectDesignator, step: FindPersonStep | CountPeopleStep
+    ) -> bool:
+        """
+        :param designator: One person of an answer of RoboKudo.
+        :param step: The step describing people.
+        :return: Whether the step describes them. The operator can be counted, but is
+            not found as somebody else.
+        """
+        if isinstance(step, FindPersonStep) and self.is_seen_at(
+            designator=designator, known_pose=self.operator.root.global_pose
+        ):
+            return False
+        activity = PersonActivity.from_words(words=step.person)
+        return activity.is_done_by(designator=designator)
+
+    def measure_offset(
+        self, *, designator: ObjectDesignator, known_pose: Pose3Dimensional
+    ) -> float:
+        """
+        :param designator: One person of an answer of RoboKudo.
+        :param known_pose: Where a person is known to be, relative to the root of the
+            world.
+        :return: How far from there RoboKudo sees the person, in meters along the floor.
+        """
+        seen_at = self.locate_person(designator=designator)
+        return math.hypot(
+            float(seen_at.x - known_pose.x), float(seen_at.y - known_pose.y)
+        )
+
+    def is_seen_at(
+        self, *, designator: ObjectDesignator, known_pose: Pose3Dimensional
+    ) -> bool:
+        """
+        :param designator: One person of an answer of RoboKudo.
+        :param known_pose: Where a person is known to be, relative to the root of the
+            world.
+        :return: Whether the two can be the same person, see :attr:`person_tolerance`.
+        """
+        offset = self.measure_offset(designator=designator, known_pose=known_pose)
+        return offset <= self.person_tolerance
+
+    @staticmethod
+    def read_features(*, designator: ObjectDesignator) -> dict[PersonFeature, str]:
+        """
+        :param designator: One person of an answer of RoboKudo about anybody.
+        :return: The words for their posture and for their gesture, as far as there are
+            any.
+        """
+        words = {
+            PersonFeature.POSE: designator.attribute,
+            PersonFeature.GESTURE: designator.description,
+        }
+        return {
+            feature: " and ".join(names).casefold()
+            for feature, names in words.items()
+            if names
+        }
+
+    def locate_known_person(self, *, words: str) -> Pose3Dimensional | None:
+        """
+        :param words: What the plan calls the person.
+        :return: Where the person stands in the world, else where the last look for them
+            saw the one closest to the middle of the current location. Nothing if it saw
+            nobody.
+        """
+        person = self.find_person(words=words)
+        if person is not None:
+            return person.root.global_pose
+        middle = self.find_location_middle(identifier=self.location_identifier)
+        return min(
+            self.seen_people.get(words, {}).values(),
+            key=lambda pose: float(pose.position.euclidean_distance(other=middle)),
+            default=None,
+        )
+
     # %% looking for objects
     def create_search(
         self, *, step: FindObjectStep
@@ -438,9 +876,10 @@ class StepMapper:
         """
         :param step: The step naming the object.
         :return: The search of the current room or place, which ends with the robot
-            telling where the object is. Only parking if the object is in the hand.
+            telling where the object is. Only parking if the object is in the hand and
+            not to be compared with others.
         """
-        if self.holds(words=step.object_name):
+        if step.superlative is None and self.holds(words=step.object_name):
             self.found_object = self.held_object
             return [self.create_parking()]
         matches = self.named_world.find_objects(
@@ -462,7 +901,7 @@ class StepMapper:
         self.found_object = item
         if step.superlative is not None:
             self.last_answer = node.label
-        self.location_identifier = node.place_identifier
+        self.enter_location(identifier=node.place_identifier)
         place = self.named_world.places[node.place_identifier]
         preposition = "in" if node.is_enclosed else "on"
         sentence = f"I found the {node.label} {preposition} the {place.label}."
@@ -665,13 +1104,16 @@ class StepMapper:
     ) -> list[StatechartNode | Match]:
         """
         :param goal_pose: Where the held object goes.
-        :return: The placing from wherever the pose can be reached.
+        :return: The placing from wherever the pose can be reached, first from where the
+            robot stands now.
         """
         standing_position = variable(
             Pose2Dimensional,
             domain=self.create_navigable_location(
-                location=ReachabilityLocation(
-                    target_pose=goal_pose, arm=self.arm, context=self.context
+                location=CurrentPoseFirstLocation(
+                    location=ReachabilityLocation(
+                        target_pose=goal_pose, arm=self.arm, context=self.context
+                    )
                 ),
                 clearance=self.clearance,
             ),
