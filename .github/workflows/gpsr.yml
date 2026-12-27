@@ -1,0 +1,82 @@
+name: GPSR demo
+# Tests the SUTURO GPSR demo: its tests, then a whole run without sound, physics and RoboKudo
+# and with stored plans. Belongs to the branch GPSR_demo only, not to main.
+defaults:
+  run:
+    shell: bash -ieo pipefail {0}
+
+on:
+  push:
+    branches: [ GPSR_demo ]
+  pull_request:
+    # ready_for_review runs the jobs a draft pull request skipped
+    types: [ opened, synchronize, reopened, ready_for_review ]
+    branches: [ GPSR_demo ]
+
+# a new push cancels the outdated run
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  to-lowercase:
+    # drafts run no CI
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.lowercase.outputs.image }}
+    steps:
+      - id: lowercase
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:jazzy" >> $GITHUB_OUTPUT
+
+  demo:
+    needs: [ to-lowercase ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      # Built by update_docker.yml, which has to run once in a new repository.
+      image: ${{ needs.to-lowercase.outputs.image }}
+      # The host's root, so free_runner_disk.sh can delete what the runner image installs.
+      options: --volume /:/host
+    env:
+      # The CPU only torch build, as in ci_reusable.yml: the CUDA build exhausts the runner disk.
+      UV_INDEX: https://download.pytorch.org/whl/cpu
+      UV_INDEX_STRATEGY: unsafe-best-match
+      QT_QPA_PLATFORM: offscreen
+      LIBGL_ALWAYS_SOFTWARE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: cognitive_robot_abstract_machine
+          submodules: recursive
+
+      - name: Free disk space
+        run: cognitive_robot_abstract_machine/scripts/free_runner_disk.sh
+
+      - name: Install dependencies
+        uses: ./cognitive_robot_abstract_machine/.github/actions/install-workspace
+        with:
+          optional-packages: cramspeech
+
+      - name: Build ORM
+        run: |
+          cd cognitive_robot_abstract_machine
+          source /opt/ros/overlay_ws/install/setup.bash
+          source /opt/ros/cram-env/bin/activate
+          python scripts/regenerate_all_orm.py
+
+      - name: Run the tests of the demo
+        run: |
+          cd cognitive_robot_abstract_machine
+          source /opt/ros/overlay_ws/install/setup.bash
+          source /opt/ros/cram-env/bin/activate
+          python -m pytest test/coraplex_test/test_suturo_gpsr_demo.py
+
+      - name: Run the whole demo
+        # also after a failed test, to show both results
+        if: ${{ !cancelled() }}
+        run: |
+          cd cognitive_robot_abstract_machine
+          source /opt/ros/overlay_ws/install/setup.bash
+          source /opt/ros/cram-env/bin/activate
+          python coraplex/demos/suturo_gpsr_demo/test_demo.py
