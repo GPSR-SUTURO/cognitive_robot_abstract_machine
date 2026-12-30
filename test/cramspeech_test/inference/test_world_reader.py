@@ -63,6 +63,7 @@ from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     TrashCan,
 )
 from semantic_digital_twin.specifications.connections import (
+    Connection6DoFSpecification,
     ScrewAxisConnectionSpecification,
 )
 from semantic_digital_twin.specifications.kinematic_structure_entities import (
@@ -73,7 +74,8 @@ from semantic_digital_twin.world_description.connections import ScrewAxisConnect
 from semantic_digital_twin.world_description.degree_of_freedom import (
     DegreeOfFreedomLimits,
 )
-from semantic_digital_twin.world_description.geometry import Scale
+from semantic_digital_twin.world_description.geometry import Box, Scale, Shape
+from semantic_digital_twin.world_description.shape_collection import ShapeCollection
 from typing_extensions import TYPE_CHECKING, TypeVar
 
 if TYPE_CHECKING:
@@ -843,12 +845,15 @@ def test_snapshot_needs_exactly_one_robot(robot_count: int) -> None:
 
 
 # %% held objects
-def add_gripper(*, world: World) -> Body:
+def add_gripper(*, world: World, shapes: tuple[Shape, ...] = ()) -> Body:
     """
     :param world: The world to add to.
-    :return: The only body of a new gripper, which has no geometry.
+    :param shapes: The geometry of the gripper.
+    :return: The only body of a new gripper.
     """
-    gripper = BodySpecification(name="gripper").spawn(world=world)
+    gripper = BodySpecification(
+        name="gripper", shapes=ShapeCollection(shapes=list(shapes))
+    ).spawn(world=world)
     with world.modify_world():
         world.add_semantic_annotation(
             semantic_annotation=SoftEndEffector(
@@ -915,3 +920,57 @@ def test_what_rests_on_a_held_object_is_held_too() -> None:
         "apple_1",
         "banana_1",
     }
+
+
+def add_loose_apple_in_a_gripper(*, world: World) -> None:
+    """
+    :param world: The world to add a gripper and an apple between its fingers to, one
+        meter above the floor. Nothing attaches the apple to the gripper.
+    """
+    root_T_apple = HomogeneousTransformationMatrix3Dimensional.from_xyz_rpy(
+        z=1, reference_frame=world.root
+    )
+    add_gripper(
+        world=world,
+        shapes=(Box(origin=root_T_apple, scale=Scale(x=0.1, y=0.1, z=0.1)),),
+    )
+    Apple.create_with_new_body_in_world(
+        name="apple",
+        world=world,
+        parent_connection_specification=Connection6DoFSpecification(),
+        world_root_T_self=root_T_apple,
+        scale=Scale(x=0.07, y=0.07, z=0.07),
+    )
+
+
+def test_object_the_gripper_only_encloses_is_held_too() -> None:
+    """
+    An apple held by friction alone is attached to no gripper.
+    """
+    world = create_world_with_room(room_class=Kitchen)
+    add_loose_apple_in_a_gripper(world=world)
+
+    graph = read_graph(world=world)
+
+    assert graph.objects == ()
+    assert [item.identifier for item in graph.held_objects] == ["apple_1"]
+
+
+def test_object_on_a_table_is_not_held_by_the_gripper_around_it() -> None:
+    """
+    The fingers stand around the apple before they close, and may never close.
+    """
+    world = create_world_with_room(room_class=Kitchen)
+    add_box(
+        world=world,
+        item_class=Table,
+        name="table",
+        center=(0, 0, 0.945),
+        size=(0.5, 0.5, 0.04),
+    )
+    add_loose_apple_in_a_gripper(world=world)
+
+    graph = read_graph(world=world)
+
+    assert graph.held_objects == ()
+    assert [item.place_identifier for item in graph.objects] == ["table_1"]

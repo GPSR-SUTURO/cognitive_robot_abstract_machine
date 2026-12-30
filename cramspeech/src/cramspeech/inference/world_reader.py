@@ -10,6 +10,7 @@ from functools import cached_property
 
 import numpy as np
 from krrood.entity_query_language.utils import camel_case_to_words
+from semantic_digital_twin.reasoning.predicates import SupportedBy
 from semantic_digital_twin.robots.robot_parts import AbstractRobot, EndEffector
 from semantic_digital_twin.semantic_annotations import semantic_annotations
 from semantic_digital_twin.semantic_annotations.mixins import (
@@ -362,15 +363,24 @@ class WorldGraphReader:
     @cached_property
     def held_bodies(self) -> frozenset[Body]:
         """
-        The bodies in the grippers and other end effectors of all robots.
+        The bodies in the grippers and other end effectors of all robots, attached to
+        them or held by friction alone.
+
+        What a gripper encloses but still stands on furniture or a floor is not held.
         """
-        return frozenset(
-            body
-            for end_effector in self.world.get_semantic_annotations_by_type(
-                semantic_annotation_type=EndEffector
-            )
-            for body in end_effector.held_bodies
-        )
+        held_bodies = set()
+        for end_effector in self.world.get_semantic_annotations_by_type(
+            semantic_annotation_type=EndEffector
+        ):
+            held_bodies.update(end_effector.held_bodies)
+            enclosed_bodies = end_effector.enclosed_bodies
+            if not any(
+                SupportedBy(supported=body, supporting=surface)()
+                for body in enclosed_bodies
+                for surface in self.furniture_and_floor_bodies
+            ):
+                held_bodies.update(enclosed_bodies)
+        return frozenset(held_bodies)
 
     @cached_property
     def furniture_by_body(self) -> dict[Body, HasRootBody]:
@@ -402,16 +412,15 @@ class WorldGraphReader:
         }
 
     @cached_property
-    def supporting_bodies(self) -> frozenset[Body]:
+    def furniture_and_floor_bodies(self) -> frozenset[Body]:
         """
-        The bodies that say where an object resting on them is: those of furniture, of
-        the floors and those the robot holds.
+        The bodies with geometry of all furniture and floors.
         """
         floors = self.world.get_semantic_annotations_by_type(
             semantic_annotation_type=Floor
         )
-        return self.held_bodies.union(
-            self.furniture_by_body, (floor.root for floor in floors)
+        return frozenset(self.furniture_by_body).union(
+            floor.root for floor in floors if floor.root.has_collision()
         )
 
     @cached_property
@@ -420,6 +429,7 @@ class WorldGraphReader:
         The body of furniture, floor or held object that comes first straight below the
         center of each object.
         """
+        supporting_bodies = self.furniture_and_floor_bodies | self.held_bodies
         # A new ray tracer: the world's own one is shared, so nothing may be removed
         # from it, and it misses some bodies added later.
         ray_tracer = RayTracer(world=self.world)
@@ -427,7 +437,7 @@ class WorldGraphReader:
             [
                 ray_tracer.scene.graph[node][1]
                 for node, body_index in ray_tracer.scene_to_index.items()
-                if ray_tracer.index_to_body[body_index] not in self.supporting_bodies
+                if ray_tracer.index_to_body[body_index] not in supporting_bodies
             ]
         )
         items = list(self.object_boxes)
