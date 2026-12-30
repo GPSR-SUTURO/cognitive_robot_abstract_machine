@@ -36,9 +36,10 @@ from cramph.composites import Sequence
 from cramph.node import StatechartNode
 from cramspeech.execution.introduction import RobotIntroduction
 from cramspeech.execution.named_world import NamedWorld
+from cramspeech.execution.people import LookingHeight, PersonActivity
 from cramspeech.execution.step_mapper import (
-    LookingHeight,
-    PersonActivity,
+    PlacementsInTurn,
+    PlacingSpot,
     StepMapper,
 )
 from cramspeech.planning_core.plan_language import PlanStep, SayToken
@@ -48,8 +49,12 @@ from krrood.entity_query_language.backends import (
 from krrood.entity_query_language.query.match import Match
 from krrood_spatial_math.spatial_types import (
     HomogeneousTransformationMatrix3Dimensional,
+    Pose3Dimensional,
 )
-from krrood_spatial_math.spatial_types_2_dimensional import Pose2Dimensional
+from krrood_spatial_math.spatial_types_2_dimensional import (
+    Point2Dimensional,
+    Pose2Dimensional,
+)
 from semantic_digital_twin.robots.hsrb import HSRB
 from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     Fridge,
@@ -1143,6 +1148,63 @@ def test_robot_tries_other_places_after_the_one_it_stands_at(
     stands_at = Pose2Dimensional.from_pose(pose=robot.root.global_pose)
     assert here.to_np() == pytest.approx(stands_at.to_np())
     assert elsewhere.to_np() != pytest.approx(stands_at.to_np())
+
+
+def test_placing_moves_on_to_the_next_free_spot(
+    holding_mapper: StepMapper,
+) -> None:
+    """
+    The arm may not get to the closest free spot from anywhere, so the robot does not
+    spend all its tries on it.
+    """
+    placing, _ = map_call(
+        holding_mapper, 'place(object="milk", location="kitchen_island_1")'
+    )
+    candidates = EntityQueryLanguageGenerativeBackend().evaluate(expression=placing)
+    tries = PlacementsInTurn(spots=[]).placements_per_turn
+
+    spots = []
+    for candidate in itertools.islice(candidates, 2 * tries):
+        spots.append(candidate.place.goal_pose)
+        assert candidate.face_and_look_at.face_at.look_target is spots[-1]
+        assert candidate.face_and_look_at.look_at.look_target is spots[-1]
+
+    closest, *_ = holding_mapper.find_placing_poses(identifier="kitchen_island_1")
+    assert spots[0].to_np() == pytest.approx(closest.to_np())
+    assert all(spot is spots[0] for spot in spots[:tries])
+    assert all(spot is spots[tries] for spot in spots[tries:])
+    assert spots[tries] is not spots[0]
+
+
+def test_every_way_to_put_something_down_is_tried_in_turn() -> None:
+    """
+    A spot that runs out of standing poses leaves its tries to the others.
+    """
+    first, second, third = (
+        PlacingSpot(
+            goal_pose=Pose3Dimensional(),
+            standing_positions=[
+                Pose2Dimensional(position=Point2Dimensional(x=index))
+                for index in range(number_of_poses)
+            ],
+        )
+        for number_of_poses in (5, 1, 2)
+    )
+
+    placements = list(
+        PlacementsInTurn(spots=[first, second, third], placements_per_turn=2)
+    )
+
+    assert [
+        (
+            placement.goal_pose is spot.goal_pose,
+            float(placement.standing_position.x),
+        )
+        for placement, spot in zip(
+            placements, [first, first, second, third, third, first, first, first]
+        )
+    ] == [(True, x) for x in (0, 1, 0, 0, 1, 2, 3, 4)]
+    assert len(placements) == 8
 
 
 def test_robot_does_not_try_to_place_from_out_of_reach(
