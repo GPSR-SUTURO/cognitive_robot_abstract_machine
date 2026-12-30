@@ -1057,10 +1057,12 @@ class GpsrDemonstration(RobotDemonstration):
 
         def say(sentence: str) -> None:
             """
-            :param sentence: What the robot says without hearing itself.
+            :param sentence: What the robot says without hearing itself. Its angle
+                brackets are left out, since they mark placeholders in a plan.
             """
+            text = sentence.translate(str.maketrans("", "", "<>"))
             with self.recognizer.microphone.mute():
-                self.perform_step(step=SayStep(text=sentence), mapper=mapper)
+                self.perform_step(step=SayStep(text=text), mapper=mapper)
 
         return TaskDialog(transcripts=transcripts, say=say).ask_for_tasks()
 
@@ -1251,8 +1253,8 @@ class GpsrDemonstration(RobotDemonstration):
         simulation.
         """
         mapper = self.create_mapper(world=world)
-        free_pose = mapper.find_placing_pose(identifier=mapper.location_identifier)
-        if free_pose is None:
+        free_poses = mapper.find_placing_poses(identifier=mapper.location_identifier)
+        if not free_poses:
             return
         taken_body = mapper.held_object.root
         open_hand = mapper.arm.end_effector.default_configuration(
@@ -1262,7 +1264,7 @@ class GpsrDemonstration(RobotDemonstration):
             actions=[SetGripperAction(gripper_configuration=open_hand)], world=world
         )
         world.move_branch(branch_root=taken_body, new_parent=world.root)
-        taken_body.parent_connection.origin = free_pose.to_coordinate_change()
+        taken_body.parent_connection.origin = free_poses[0].to_coordinate_change()
 
     def empty_hand(self, *, world: World) -> None:
         """
