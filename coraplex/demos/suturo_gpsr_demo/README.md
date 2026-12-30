@@ -7,7 +7,8 @@ tasks, turns each into a plan and carries them out together, in as few room visi
 |---|---|
 | `demo.py` | `GpsrDemonstration`: the scene, the conversation and what the robot says about itself |
 | `real_demo.py` | `RealGpsrDemonstration`: the same on the real HSR, with Pumas and RoboKudo; **not tested on the robot yet** |
-| `test_demo.py` | The run in CI: no sound, no physics, no RoboKudo and stored plans |
+| `test_demo.py` | A quick check of a whole run: no sound, no physics, no RoboKudo and stored plans |
+| `tests/` | The tests of the demo |
 
 ## 1. Set up
 

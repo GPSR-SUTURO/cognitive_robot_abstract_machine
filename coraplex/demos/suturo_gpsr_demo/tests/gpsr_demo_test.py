@@ -1,5 +1,9 @@
 """
 How the SUTURO GPSR demonstration turns the steps of a plan into what the HSR does.
+
+Run it from the root of the repository, with ROS 2 and the ROS workspace sourced::
+
+    python -m pytest coraplex/demos/suturo_gpsr_demo/tests/gpsr_demo_test.py
 """
 
 from __future__ import annotations
@@ -68,6 +72,7 @@ from krrood_spatial_math.spatial_types import (
 )
 from robokudo.io.simulated_camera import RoboKudoSimulatedPerception
 from semantic_digital_twin.adapters.multi_sim import MujocoSim
+from semantic_digital_twin.datastructures.prefixed_name import PrefixedName
 from semantic_digital_twin.reasoning.queries import find_the_room_of_an_object
 from semantic_digital_twin.robots.hsrb import HSRB
 from semantic_digital_twin.semantic_annotations.mixins import (
@@ -82,8 +87,10 @@ from semantic_digital_twin.semantic_annotations.semantic_annotations import (
     Wall,
 )
 from semantic_digital_twin.specifications.connections import Connection6DoFSpecification
+from semantic_digital_twin.specifications.robots import RobotSpecification
 from semantic_digital_twin.world import World
 from semantic_digital_twin.world_description.geometry import Scale
+from semantic_digital_twin.world_description.world_entity import Body
 
 pytestmark = pytest.mark.skipif(
     not HSRB.is_description_installed(),
@@ -98,7 +105,7 @@ def load_script(name: str, *, folder_name: str = "suturo_gpsr_demo") -> ModuleTy
     :param folder_name: The folder of the demonstration.
     :return: The module of the script, which finds the scripts beside it.
     """
-    folder = Path(__file__).parents[2] / "coraplex" / "demos" / folder_name
+    folder = Path(__file__).parents[2] / folder_name
     specification = importlib.util.spec_from_file_location(
         f"{folder_name}_{name}", folder / f"{name}.py"
     )
@@ -640,6 +647,30 @@ say(text="<time>")"""
     at_the_desk, at_the_operator = command.steps
     assert at_the_desk.rooms == {LivingRoom}
     assert at_the_operator.rooms == {Kitchen}
+    [carry] = command.carries
+    assert (carry.pick_up, carry.put_down) == (at_the_desk, at_the_operator)
+
+
+def test_a_command_holds_its_object_no_longer_than_to_the_giving(
+    demonstration: Any, kitchen: World
+) -> None:
+    """
+    The hand is empty on the way back to the living room, so another command may use it.
+    """
+    plan = InstructionPlan.read_python_text(
+        text="""\
+navigate(location="desk_1")
+pick_up(object="cup")
+give(object="cup", person="operator")
+navigate(location="desk_1")
+say(text="<time>")"""
+    )
+
+    [command] = demonstration.split_by_room(
+        plan=plan, instruction="Bring the cup.", position=None, world=kitchen
+    )
+
+    at_the_desk, at_the_operator, _ = command.steps
     [carry] = command.carries
     assert (carry.pick_up, carry.put_down) == (at_the_desk, at_the_operator)
 
@@ -1814,6 +1845,23 @@ def test_the_windows_are_shown_unless_left_out(gpsr_demo: ModuleType) -> None:
 
     assert not shown["headless"]
     assert hidden["headless"]
+
+
+@pytest.fixture
+def simulated_hsrb() -> Iterator[tuple[HSRB, MujocoSim]]:
+    """
+    An HSRB on an empty floor, performing in a stepped MuJoCo simulation.
+    """
+    world = World()
+    with world.modify_world():
+        world.add_kinematic_structure_entity(
+            kinematic_structure_entity=Body(name=PrefixedName(name="floor"))
+        )
+    hsrb = RobotSpecification(semantic_annotation_type=HSRB).spawn(world=world)
+    simulation = MujocoSim(world=world, headless=True)
+    simulation.start_stepped_simulation()
+    yield hsrb, simulation
+    simulation.stop_simulation()
 
 
 def test_a_long_squeeze_does_not_delay_letting_go(
